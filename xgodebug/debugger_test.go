@@ -31,6 +31,7 @@ import (
 	_ "github.com/goplus/ixgo/pkg/strings"
 	"github.com/goplus/ixgo/xgobuild"
 	_ "github.com/goplus/ixgo/xgobuild/pkg/gsh"
+	"golang.org/x/tools/go/ssa"
 )
 
 func ExampleNew() {
@@ -92,7 +93,7 @@ func prepareScript(t *testing.T, ctx *ixgo.Context, source string, config Config
 
 func (s *testSession) load(ctx *ixgo.Context, source string) {
 	s.t.Helper()
-	pkg, bind, err := s.LoadScript(ctx, []byte(source))
+	pkg, bind, err := LoadScript(ctx, []byte(source), s)
 	if err != nil {
 		s.t.Fatal(err)
 	}
@@ -176,6 +177,69 @@ func main() {
  //line main.xgo:2
  n++
 }`
+
+type bindingObserver struct {
+	source string
+	pkg    *ssa.Package
+}
+
+func (*bindingObserver) Debug(*ixgo.DebugInfo) {}
+func (o *bindingObserver) Bind(source []byte, pkg *ssa.Package) {
+	o.source, o.pkg = string(source), pkg
+}
+
+func TestLoadScriptObserver(t *testing.T) {
+	ctx := ixgo.NewContext(0)
+	mode := ctx.BuilderMode
+	Install(ctx, nil)
+	pkg, bind, err := LoadScript(ctx, []byte(twoStatements), nil)
+	if err != nil || pkg == nil || bind != nil || ctx.BuilderMode != mode {
+		t.Fatalf("ordinary load with nil observer failed or enabled debugging: %v", err)
+	}
+
+	var o bindingObserver
+	pkg, bind, err = LoadScript(ixgo.NewContext(0), []byte(twoStatements), &o)
+	if err != nil || pkg == nil || bind == nil || o.pkg != nil {
+		t.Fatalf("expected deferred Bind after successful load: %v", err)
+	}
+	bind()
+	if o.pkg != pkg || o.source != twoStatements {
+		t.Fatal("Bind received the wrong package or source")
+	}
+	if _, bind, err := LoadScript(ixgo.NewContext(0), []byte("invalid"), &o); err == nil || bind != nil {
+		t.Fatal("failed load must return an error and no callback")
+	}
+}
+
+type loadingObserver struct {
+	bindingObserver
+	bind func()
+}
+
+func (o *loadingObserver) LoadScript(ctx *ixgo.Context, source []byte) (*ssa.Package, func(), error) {
+	pkg, err := ctx.LoadFile("custom.go", append([]byte("package main\n"), source...))
+	return pkg, o.bind, err
+}
+
+func TestLoadScriptCustomLoaderOwnsBinding(t *testing.T) {
+	// Only the custom loader can compile a body without a package clause.
+	body := []byte("func main() {}")
+	var o loadingObserver
+	if pkg, bind, err := LoadScript(ixgo.NewContext(0), body, &o); err != nil || pkg == nil || bind != nil || o.pkg != nil {
+		t.Fatalf("nil callback must skip Bind: %v", err)
+	}
+
+	calls := 0
+	o.bind = func() { calls++ }
+	_, bind, err := LoadScript(ixgo.NewContext(0), body, &o)
+	if err != nil || bind == nil || calls != 0 {
+		t.Fatalf("loader callback missing or called early: %v", err)
+	}
+	bind()
+	if calls != 1 || o.pkg != nil {
+		t.Fatal("only the loader callback should run")
+	}
+}
 
 func TestExecutionTrackerAlongsideDebugger(t *testing.T) {
 	// Track actual debug references independently of the before-statement stops.
