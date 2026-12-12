@@ -165,17 +165,31 @@ func (f *invocation) variable(values *valueSnapshot, obj *types.Var) Variable {
 	return Variable{Name: obj.Name(), Type: shortText(obj.Type().String()), Value: "<unavailable>"}
 }
 
-// Resolve bindings before rendering so the stopped frame allocates just the
-// visible variables. File-scope imports cannot contribute a local.
+// Names is already sorted and unique within a scope. Merge only when
+// multiple scopes contribute names, excluding the file's imports.
+func localNames(scope, pkgScope *types.Scope) []string {
+	var names []string
+	merged := false
+	for s := scope; s != nil && s.Parent() != pkgScope; s = s.Parent() {
+		if len(names) == 0 {
+			names = s.Names()
+		} else if s.Len() != 0 {
+			names = append(names, s.Names()...)
+			merged = true
+		}
+	}
+	if merged {
+		slices.Sort(names)
+		names = slices.Compact(names)
+	}
+	return names
+}
+
+// Resolve bindings before rendering so only visible variables use the budget.
 func (f *invocation) visibleLocals(locals []*types.Var, pkgScope *types.Scope, hasReceiver bool) []*types.Var {
 	scope := pkgScope.Innermost(f.scopePos)
-	var names []string
-	for s := scope; s != nil && s.Parent() != pkgScope; s = s.Parent() {
-		names = append(names, s.Names()...)
-	}
-	slices.Sort(names)
 	body := f.sourceFrame().fn.Syntax()
-	for _, name := range slices.Compact(names) {
+	for _, name := range localNames(scope, pkgScope) {
 		if name == "_" || !token.IsIdentifier(name) {
 			continue
 		}

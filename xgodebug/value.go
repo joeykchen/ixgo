@@ -31,6 +31,14 @@ const (
 	maxValueText     = 256
 )
 
+// Every array and slice uses the same bounded set of display names.
+var indexNames = func() (names [maxValueChildren]string) {
+	for i := range names {
+		names[i] = "[" + strconv.Itoa(i) + "]"
+	}
+	return names
+}()
+
 type valueSnapshot struct {
 	scriptPackage string
 	remaining     int
@@ -110,7 +118,10 @@ func (s *valueSnapshot) expand(result *Variable, v reflect.Value, depth int) {
 		v = v.Elem()
 	}
 
-	var count int
+	limit := maxValueChildren
+	if depth >= maxValueDepth {
+		limit = 0
+	}
 	switch v.Kind() {
 	case reflect.Struct:
 		if pkg := v.Type().PkgPath(); pkg != "" && pkg != s.scriptPackage {
@@ -118,28 +129,30 @@ func (s *valueSnapshot) expand(result *Variable, v reflect.Value, depth int) {
 			result.Value += " (host)"
 			return
 		}
-		count = v.NumField()
+		s.children(result, v.NumField(), limit, func(i int) Variable {
+			return s.variable(v.Type().Field(i).Name, v.Field(i), depth+1, false)
+		})
 	case reflect.Array, reflect.Slice:
-		count = v.Len()
 		result.Indexed = true
-		result.Value += " (len=" + strconv.Itoa(count) + ")"
+		result.Value += " (len=" + strconv.Itoa(v.Len()) + ")"
+		s.children(result, v.Len(), limit, func(i int) Variable {
+			return s.variable(indexNames[i], v.Index(i), depth+1, false)
+		})
 	case reflect.Pointer:
-		count = 1
+		s.children(result, 1, limit, func(int) Variable {
+			return s.variable("*", v.Elem(), depth+1, false)
+		})
 	}
+}
 
-	for i := 0; i < min(count, maxValueChildren) && s.remaining > 0 && depth < maxValueDepth; i++ {
-		var name string
-		var child reflect.Value
-		switch v.Kind() {
-		case reflect.Struct:
-			name, child = v.Type().Field(i).Name, v.Field(i)
-		case reflect.Array, reflect.Slice:
-			name, child = "["+strconv.Itoa(i)+"]", v.Index(i)
-		case reflect.Pointer:
-			name, child = "*", v.Elem()
-		}
+// Reserve only the visible prefix. Charge each child before descending
+// because a nested value can consume the rest of the stop's budget.
+func (s *valueSnapshot) children(result *Variable, count, limit int, read func(int) Variable) {
+	n := min(count, limit, s.remaining)
+	result.Children = slices.Grow(result.Children, n)
+	for i := 0; i < n && s.remaining > 0; i++ {
 		s.remaining--
-		result.Children = append(result.Children, s.variable(name, child, depth+1, false))
+		result.Children = append(result.Children, read(i))
 	}
 	markTruncation(result, count)
 }
@@ -173,27 +186,23 @@ func (s *valueSnapshot) expandMap(result *Variable, v reflect.Value) {
 	count := v.Len()
 	result.Value = result.Type + " (len=" + strconv.Itoa(count) + ")"
 	iter := v.MapRange()
-	for len(result.Children) < maxValueChildren && s.remaining > 0 && iter.Next() {
+	s.children(result, count, maxValueChildren, func(i int) Variable {
+		iter.Next() // Only private maps are expanded, so count is stable.
 		key := iter.Key()
-		s.remaining--
-		var child Variable
 		if label, ok := scalarText(key); ok {
-			child = s.variable("["+label+"]", iter.Value(), 1, false)
-		} else {
-			// Keep keys without a short unique literal visible separately (e.g.
-			// map[any] with int(1) and int64(1), or several different NaNs).
-			child = Variable{Name: "entry " + strconv.Itoa(len(result.Children)), Value: "map entry"}
-			if s.remaining >= 2 {
-				s.remaining -= 2
-				child.Children = []Variable{s.variable("key", key, 2, false), s.variable("value", iter.Value(), 2, false)}
-			} else {
-				markTruncation(&child, 2)
-			}
+			return s.variable("["+label+"]", iter.Value(), 1, false)
 		}
-		result.Children = append(result.Children, child)
-	}
+		// A key without a unique literal (e.g. NaN) needs its own row.
+		entry := Variable{Name: "entry " + strconv.Itoa(i), Value: "map entry"}
+		if s.remaining >= 2 {
+			s.remaining -= 2
+			entry.Children = []Variable{s.variable("key", key, 2, false), s.variable("value", iter.Value(), 2, false)}
+		} else {
+			markTruncation(&entry, 2)
+		}
+		return entry
+	})
 	slices.SortStableFunc(result.Children, func(a, b Variable) int { return strings.Compare(a.Name, b.Name) })
-	markTruncation(result, count)
 }
 
 // scalarText returns an empty string for unsupported kinds. Only complete

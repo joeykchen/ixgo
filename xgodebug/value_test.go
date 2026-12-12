@@ -100,6 +100,10 @@ func TestSnapshotValueCopiesAndBounds(t *testing.T) {
 	if got := describe("array", [2]int{1, 2}); !got.Indexed || field(t, got, "[1]").Value != "2" {
 		t.Fatalf("array = %+v", got)
 	}
+	wide := describe("wide", [maxValueChildren + 1]int{})
+	if len(wide.Children) != maxValueChildren || wide.Children[maxValueChildren-1].Name != fmt.Sprintf("[%d]", maxValueChildren-1) {
+		t.Fatalf("array preview = %+v", wide)
+	}
 	if got := describe("nil", (*node)(nil)); got.Value != "nil" || got.Type == "nil" {
 		t.Fatalf("typed nil = %+v", got)
 	}

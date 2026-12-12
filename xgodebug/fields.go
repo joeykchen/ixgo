@@ -313,19 +313,14 @@ func (c *scriptClass) snapshot(values *valueSnapshot, self any) *Variable {
 	}
 	typ := shortText(v.Type().String())
 	receiver := &Variable{Name: "this", Type: typ, Value: typ}
-	for _, field := range c.fields {
-		if values.remaining == 0 || len(receiver.Children) >= maxFrameVariables {
-			break
-		}
-		values.remaining--
-		item := Variable{Name: field.name, Type: field.typ, Value: "<unavailable>"}
+	values.children(receiver, len(c.fields), maxFrameVariables, func(i int) Variable {
+		field := c.fields[i]
 		if field.index != nil {
 			if value, err := instance.FieldByIndexErr(field.index); err == nil {
-				item = values.variable(field.name, value, 0, false)
+				return values.variable(field.name, value, 0, false)
 			}
 		}
-		receiver.Children = append(receiver.Children, item)
-	}
-	markTruncation(receiver, len(c.fields))
+		return Variable{Name: field.name, Type: field.typ, Value: "<unavailable>"}
+	})
 	return receiver
 }
