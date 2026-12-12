@@ -414,6 +414,18 @@ func main() {
 	s.continueToExit()
 }
 
+func TestLineDirective(t *testing.T) {
+	loc, ext := parseLineDirective("", `//line v1.2\docs\Case_test.gox:007:0`)
+	if loc != (location{"v1.2/docs/Case_test.gox", 7}) || ext != ".gox" {
+		t.Fatalf("got %v, %q", loc, ext)
+	}
+	for _, pos := range []string{"", "0", "-1", "+1", "18446744073709551616", "1:", "1:-2", "1:2:3", "1:2 "} {
+		if loc, _ := parseLineDirective("", "//line main.xgo:"+pos); loc.source != "" {
+			t.Errorf("accepted position %q", pos)
+		}
+	}
+}
+
 func TestSourceLinesIgnoreStringContentsAndKeepPaths(t *testing.T) {
 	const source = "package main\nvar raw = `\n//line false.xgo:9:1\nstring contents\n`\n" +
 		"func main() {\n\t//line left/Counter.xgo:2:1\n_ = raw\n\t//line right/Counter.xgo:3:1\n_ = raw\n" +

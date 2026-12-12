@@ -23,7 +23,6 @@ import (
 	"io/fs"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -63,8 +62,6 @@ type scriptFunction struct {
 	receiverPos token.Pos
 }
 
-var lineDirective = regexp.MustCompile(`^//line (.+(\.[^./\\:]+)):([0-9]+)(:[0-9]+)?$`)
-
 // lookupClass is used both when compiling a single file and when reading
 // the //line directives of a package compiled by the host.
 func (d *Debugger) lookupClass(ext string) (*modfile.Project, bool) {
@@ -101,6 +98,32 @@ func sourceName(root, name string) string {
 	return name
 }
 
+// parseLineDirective reads //line file.ext:line[:column]. Only a colon
+// after the extension separates the position from a Windows path.
+func parseLineDirective(root, text string) (location, string) {
+	raw, ok := strings.CutPrefix(text, "//line ")
+	if !ok {
+		return location{}, ""
+	}
+	dot := strings.LastIndexByte(raw, '.')
+	if dot <= 0 {
+		return location{}, ""
+	}
+	ext, pos, ok := strings.Cut(raw[dot:], ":")
+	if !ok || len(ext) < 2 || strings.ContainsAny(ext, "/\\") {
+		return location{}, ""
+	}
+	row, col, hasCol := strings.Cut(pos, ":")
+	if hasCol && (col == "" || strings.Trim(col, "0123456789") != "") {
+		return location{}, ""
+	}
+	line, err := strconv.ParseUint(row, 10, strconv.IntSize-1)
+	if err != nil || line == 0 {
+		return location{}, ""
+	}
+	return location{sourceName(root, raw[:dot+len(ext)]), int(line)}, ext
+}
+
 // XGo emits a //line comment immediately above each lowered statement. Some
 // comments are indented, which the Go parser does not treat as directives.
 // Match physical positions to the comments without changing the input to ixgo.
@@ -110,25 +133,20 @@ func (d *Debugger) sourceLines(file *token.File, comments []*ast.CommentGroup, r
 	mixed := false
 	for _, group := range comments {
 		for _, comment := range group.List {
-			m := lineDirective.FindStringSubmatch(comment.Text)
-			if m == nil {
+			loc, ext := parseLineDirective(root, comment.Text)
+			if loc.source == "" {
 				continue
 			}
-			line, err := strconv.Atoi(m[3])
-			name := sourceName(root, m[1])
-			if err != nil || line <= 0 || name == "" {
-				continue
-			}
-			if p, ok := d.lookupClass(modfile.ClassExt(path.Base(name))); ok {
+			if p, ok := d.lookupClass(modfile.ClassExt(path.Base(loc.source))); ok {
 				if project == nil {
 					project = p
 				} else if project != p {
 					mixed = true
 				}
-			} else if !xgobuild.IsSourceExt(m[2]) && !slices.Contains(d.config.SourceExtensions, m[2]) {
+			} else if !xgobuild.IsSourceExt(ext) && !slices.Contains(d.config.SourceExtensions, ext) {
 				continue
 			}
-			lines[file.PositionFor(comment.Pos(), false).Line+1] = location{name, line}
+			lines[file.PositionFor(comment.Pos(), false).Line+1] = loc
 		}
 	}
 	// Mixed projects share source mapping but have no common receiver layout.
