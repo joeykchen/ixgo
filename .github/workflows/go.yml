@@ -37,6 +37,11 @@ jobs:
     - name: Test xgobuild
       run: go test -race -v -coverprofile="coverage.xgobuild.txt" -covermode=atomic ./xgobuild
 
+    - name: Test XGo debugger
+      run: |
+        go test -race ./xgodebug/...
+        go test -race -tags instruction ./xgodebug/...
+
     - name: Test transform
       run: go test -race -v -coverprofile="coverage.transform.txt" -covermode=atomic ./transform/...
 
