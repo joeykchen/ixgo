@@ -10,6 +10,7 @@ import (
 	"go/types"
 	"sort"
 
+	"github.com/goplus/ixgo/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -362,14 +363,12 @@ func receiverTransformUpdates(key string, functions map[*ssa.Function]map[ssa.Va
 				updates[store] = receiverUpdate{Op: op, Operand: other}
 			}
 		}
-		for _, block := range fn.Blocks {
-			for _, instr := range block.Instrs {
-				if store, ok := instr.(*ssa.Store); ok && matched(store.Addr) {
-					if !stores[store] {
-						return nil, false
-					}
-					written = true
+		for instr := range ssautil.Instructions(fn) {
+			if store, ok := instr.(*ssa.Store); ok && matched(store.Addr) {
+				if !stores[store] {
+					return nil, false
 				}
+				written = true
 			}
 		}
 	}
@@ -378,10 +377,7 @@ func receiverTransformUpdates(key string, functions map[*ssa.Function]map[ssa.Va
 
 func receiverSingleUse(v ssa.Value) ssa.Instruction {
 	var use ssa.Instruction
-	for _, ref := range *v.Referrers() {
-		if _, ok := ref.(*ssa.DebugRef); ok {
-			continue
-		}
+	for ref := range ssautil.NonDebugReferrers(v) {
 		if use != nil {
 			return nil
 		}

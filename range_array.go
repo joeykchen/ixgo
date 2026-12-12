@@ -5,6 +5,7 @@ import (
 	"go/types"
 	"strings"
 
+	"github.com/goplus/ixgo/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -26,8 +27,10 @@ func skipUnusedArrayDeref(v *ssa.UnOp) bool {
 	if block == nil || len(block.Succs) != 1 || !strings.HasPrefix(block.Succs[0].Comment, "rangeindex.") {
 		return false
 	}
-	refs, ok := nonDebugReferrers(v)
-	if !ok || len(refs) != 0 {
+	if v.Referrers() == nil {
+		return false
+	}
+	for range ssautil.NonDebugReferrers(v) {
 		return false
 	}
 	if _, ok := types.Unalias(v.Type()).Underlying().(*types.Array); !ok {
@@ -100,19 +103,4 @@ func arrayPointerOperandHasEffectAfter(v ssa.Value, after token.Pos, seen map[ss
 		}
 	}
 	return false
-}
-
-// nonDebugReferrers omits DebugRef so GlobalDebug does not keep the unused
-// range deref alive.
-func nonDebugReferrers(v ssa.Value) (refs []ssa.Instruction, available bool) {
-	all := v.Referrers()
-	if all == nil {
-		return nil, false
-	}
-	for _, ref := range *all {
-		if _, ok := ref.(*ssa.DebugRef); !ok {
-			refs = append(refs, ref)
-		}
-	}
-	return refs, true
 }

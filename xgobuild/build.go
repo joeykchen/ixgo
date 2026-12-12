@@ -22,6 +22,7 @@ import (
 	goast "go/ast"
 	"go/types"
 	"os"
+	"slices"
 
 	"github.com/goplus/gogen"
 	"github.com/goplus/ixgo"
@@ -53,7 +54,8 @@ const (
 )
 
 var (
-	projects = make(map[string]*modfile.Project)
+	projects         = make(map[string]*modfile.Project)
+	sourceExtensions = []string{".xgo", ".gop", ".gox"}
 )
 
 func RegisterClassFileType(ext string, class string, works []*modfile.Class, pkgPaths ...string) *modfile.Project {
@@ -63,12 +65,7 @@ func RegisterClassFileType(ext string, class string, works []*modfile.Class, pkg
 		Works:    works,
 		PkgPaths: pkgPaths,
 	}
-	if ext != "" {
-		projects[ext] = proj
-	}
-	for _, w := range works {
-		projects[w.Ext] = proj
-	}
+	RegisterProject(proj)
 	return proj
 }
 
@@ -83,45 +80,39 @@ func RegisterProject(proj *modfile.Project) {
 
 func init() {
 	cl.SetDebug(cl.FlagNoMarkAutogen)
-	ixgo.RegisterFileProcess(".xgo", BuildFile)
-	ixgo.RegisterFileProcess(".gop", BuildFile)
-	ixgo.RegisterFileProcess(".gox", BuildFile)
+	for _, ext := range sourceExtensions {
+		ixgo.RegisterFileProcess(ext, BuildFile)
+	}
 	ixgo.RegisterFileProcess(".gsh", BuildFile)
 	RegisterClassFileType(".gmx", "Game", []*Class{{Ext: ".spx", Class: "Sprite"}}, "github.com/goplus/spx", "math")
 	RegisterClassFileType(".gsh", "App", nil, "github.com/qiniu/x/gsh", "math")
 	RegisterClassFileType("_test.gox", "App", []*Class{{Ext: "_test.gox", Class: "Case"}}, "github.com/goplus/xgo/test")
 }
 
-func BuildFile(ctx *ixgo.Context, filename string, src interface{}) (data []byte, err error) {
-	defer func() {
-		r := recover()
-		if r != nil {
-			err = fmt.Errorf("compile %v failed. %v", filename, r)
-		}
-	}()
-	c := NewContext(ctx)
-	pkg, err := c.ParseFile(filename, src)
-	if err != nil {
-		return nil, err
-	}
-	return pkg.ToSource()
+// BuildFile generates Go source using the registered classfiles.
+func BuildFile(ctx *ixgo.Context, filename string, src any) (data []byte, err error) {
+	defer recoverCompilePanic(filename, &err)
+	return toSource(NewContext(ctx).ParseFile(filename, src))
+}
+
+// BuildFile generates Go source using the context's class lookup.
+func (c *Context) BuildFile(filename string, src any) (data []byte, err error) {
+	defer recoverCompilePanic(filename, &err)
+	return toSource(c.ParseFile(filename, src))
 }
 
 // BuildFSDir compiles the XGo package in dir using the registered classfiles.
 func BuildFSDir(ctx *ixgo.Context, fs parser.FileSystem, dir string) (data []byte, err error) {
 	defer recoverCompilePanic(dir, &err)
-	return NewContext(ctx).buildFSDir(fs, dir)
+	return toSource(NewContext(ctx).ParseFSDir(fs, dir))
 }
 
 func BuildDir(ctx *ixgo.Context, dir string) (data []byte, err error) {
-	defer func() {
-		r := recover()
-		if r != nil {
-			err = fmt.Errorf("compile %v failed. %v", dir, r)
-		}
-	}()
-	c := NewContext(ctx)
-	pkg, err := c.ParseDir(dir)
+	defer recoverCompilePanic(dir, &err)
+	return toSource(NewContext(ctx).ParseDir(dir))
+}
+
+func toSource(pkg *Package, err error) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -202,7 +193,7 @@ type Context struct {
 
 // ClassInfo describes a file according to the package-level class registrations.
 func ClassInfo(fname string) (autoLambdas map[string]int, isProj, ok bool) {
-	return classInfo(fname, lookupRegisteredClass)
+	return classInfo(fname, LookupClass)
 }
 
 func ClassKind(fname string) (isProj, ok bool) {
@@ -223,8 +214,15 @@ func NewContext(ctx *ixgo.Context) *Context {
 	return c
 }
 
-// lookupRegisteredClass returns the registered project for ext.
-func lookupRegisteredClass(ext string) (*Project, bool) {
+// IsSourceExt reports whether ext is an ordinary XGo file extension.
+// Class files use the compiler's class lookup instead.
+func IsSourceExt(ext string) bool {
+	return slices.Contains(sourceExtensions, ext)
+}
+
+// LookupClass returns the project registered for a class extension.
+// Registered projects are shared and must be treated as read-only.
+func LookupClass(ext string) (*Project, bool) {
 	project, ok := projects[ext]
 	return project, ok
 }
@@ -243,7 +241,7 @@ func (c *Context) lookupClass(ext string) (*Project, bool) {
 	if c.LookupClass != nil {
 		return c.LookupClass(ext)
 	}
-	return lookupRegisteredClass(ext)
+	return LookupClass(ext)
 }
 
 // classInfo supplies the context's class information to the parser.
@@ -388,16 +386,7 @@ func (c *Context) ParseDir(dir string) (*Package, error) {
 // class lookup. Compilation panics are returned as errors.
 func (c *Context) BuildFSDir(fs parser.FileSystem, dir string) (data []byte, err error) {
 	defer recoverCompilePanic(dir, &err)
-	return c.buildFSDir(fs, dir)
-}
-
-// buildFSDir parses and generates Go source for the package in dir.
-func (c *Context) buildFSDir(fs parser.FileSystem, dir string) ([]byte, error) {
-	pkg, err := c.ParseFSDir(fs, dir)
-	if err != nil {
-		return nil, err
-	}
-	return pkg.ToSource()
+	return toSource(c.ParseFSDir(fs, dir))
 }
 
 func (c *Context) ParseFSDir(fs parser.FileSystem, dir string) (*Package, error) {

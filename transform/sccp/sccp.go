@@ -18,6 +18,7 @@ import (
 	"go/types"
 	_ "unsafe"
 
+	"github.com/goplus/ixgo/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -113,20 +114,7 @@ func functions(pkg *ssa.Package) []*ssa.Function {
 			add(anon)
 		}
 	}
-	for _, mem := range pkg.Members {
-		switch mem := mem.(type) {
-		case *ssa.Function:
-			add(mem)
-		case *ssa.Type:
-			if named, ok := mem.Type().(*types.Named); ok {
-				for i := 0; i < named.NumMethods(); i++ {
-					if fn := pkg.Prog.FuncValue(named.Method(i)); fn != nil {
-						add(fn)
-					}
-				}
-			}
-		}
-	}
+	ssautil.VisitFunctionRoots(pkg, add)
 	return fns
 }
 
