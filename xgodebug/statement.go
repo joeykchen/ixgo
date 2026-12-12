@@ -109,7 +109,8 @@ func checkTypeSwitchGuards(ctx *ixgo.Context, file *ast.File, source []byte) err
 
 func (m *statementBuilder) instrument(file *ast.File, framework string) {
 	hasFramework := framework != "" && slices.ContainsFunc(file.Imports, func(imp *ast.ImportSpec) bool {
-		return imp.Path.Value == strconv.Quote(framework)
+		path, err := strconv.Unquote(imp.Path.Value)
+		return err == nil && path == framework
 	})
 	// Function bodies own their nested closures. Stop here to avoid walking
 	// the instrumentation added while visiting a declaration or initializer.

@@ -613,7 +613,7 @@ func TestConfiguredClassReceiver(t *testing.T) {
 type DocumentBase struct { Internal int }
 type PageBase struct { Internal int }`
 	const source = `package main
-import "test.local/notebook"
+import %s
 type Document struct { notebook.DocumentBase; Page *Page; count int }
 type Page struct { notebook.PageBase; *Document; index int }
 func (this *Page) check() {
@@ -636,20 +636,21 @@ func main() {
 		Works:    []*modfile.Class{{Class: "CoverBase"}, {Class: "PageBase", Ext: ".page", Embedded: true}},
 	}
 	for _, tc := range []struct {
-		name         string
-		config       Config
-		count, index string
+		name, importLiteral string
+		config              Config
+		count, index        string
 	}{
-		{"no framework", Config{}, "", ""},
-		{"unknown concurrency", Config{Project: project}, "<unavailable>", "<unavailable>"},
-		{"serial callbacks", Config{Project: project, TrustSerialHost: true}, "3", "7"},
+		{"no framework", `"test.local/notebook"`, Config{}, "", ""},
+		{"unknown concurrency", "`test.local/notebook`", Config{Project: project}, "<unavailable>", "<unavailable>"},
+		{"serial callbacks", `"test.local/notebook"`, Config{Project: project, TrustSerialHost: true}, "3", "7"},
+		{"escaped import", `"test.local/\x6eotebook"`, Config{Project: project, TrustSerialHost: true}, "3", "7"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := ixgo.NewContext(0)
 			if err := ctx.AddImportFile(project.PkgPaths[0], "notebook.go", framework); err != nil {
 				t.Fatal(err)
 			}
-			s := prepareScript(t, ctx, source, tc.config)
+			s := prepareScript(t, ctx, fmt.Sprintf(source, tc.importLiteral), tc.config)
 			if got := len(s.locations["Page.page"]) != 0; got != (tc.config.Project != nil) {
 				t.Fatalf("configured extension: %v", s.locations)
 			}
