@@ -21,13 +21,16 @@ import (
 	"go/token"
 	"go/types"
 	"io/fs"
-	"iter"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
+	"github.com/goplus/ixgo/internal/ssautil"
+	"github.com/goplus/ixgo/xgobuild"
+	"github.com/goplus/mod/modfile"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -62,45 +65,77 @@ type scriptFunction struct {
 
 var lineDirective = regexp.MustCompile(`^//line (.+(\.[^./\\:]+)):([0-9]+)(:[0-9]+)?$`)
 
-func sourceExtension(ext string, extra []string) bool {
-	switch ext {
-	case ".xgo", ".gox", ".gop":
-		return true
+// lookupClass is used both when compiling a single file and when reading
+// the //line directives of a package compiled by the host.
+func (d *Debugger) lookupClass(ext string) (*modfile.Project, bool) {
+	p := d.config.Project
+	if p == nil {
+		return xgobuild.LookupClass(ext)
 	}
-	return slices.Contains(extra, ext)
+	if p.Ext == ext || slices.ContainsFunc(p.Works, func(w *modfile.Class) bool {
+		return w != nil && w.Ext == ext
+	}) {
+		return p, true
+	}
+	return nil, false
+}
+
+// Keep source identifiers portable and confined to the host's source root.
+// The compiler can emit both native absolute paths and virtual FS paths.
+func sourceName(root, name string) string {
+	name = strings.ReplaceAll(name, "\\", "/")
+	if filepath.IsAbs(name) {
+		if root == "" {
+			return ""
+		}
+		rel, err := filepath.Rel(root, name)
+		if err != nil {
+			return ""
+		}
+		name = filepath.ToSlash(rel)
+	}
+	name = path.Clean(name)
+	if !fs.ValidPath(name) || !filepath.IsLocal(name) || strings.Contains(name, ":") {
+		return ""
+	}
+	return name
 }
 
 // XGo emits a //line comment immediately above each lowered statement. Some
 // comments are indented, which the Go parser does not treat as directives.
 // Match physical positions to the comments without changing the input to ixgo.
-func sourceLines(file *token.File, comments []*ast.CommentGroup, extensions []string) map[int]location {
+func (d *Debugger) sourceLines(file *token.File, comments []*ast.CommentGroup, root string) (map[int]location, classLayout) {
 	lines := make(map[int]location)
+	project := d.config.Project
+	mixed := false
 	for _, group := range comments {
 		for _, comment := range group.List {
 			m := lineDirective.FindStringSubmatch(comment.Text)
-			if m == nil || !sourceExtension(m[2], extensions) {
+			if m == nil {
 				continue
 			}
-			name := path.Clean(strings.ReplaceAll(m[1], "\\", "/"))
 			line, err := strconv.Atoi(m[3])
-			if err == nil && line > 0 && fs.ValidPath(name) {
-				lines[file.PositionFor(comment.Pos(), false).Line+1] = location{name, line}
+			name := sourceName(root, m[1])
+			if err != nil || line <= 0 || name == "" {
+				continue
 			}
-		}
-	}
-	return lines
-}
-
-func instructions(fn *ssa.Function) iter.Seq[ssa.Instruction] {
-	return func(yield func(ssa.Instruction) bool) {
-		for _, block := range fn.Blocks {
-			for _, ins := range block.Instrs {
-				if !yield(ins) {
-					return
+			if p, ok := d.lookupClass(modfile.ClassExt(path.Base(name))); ok {
+				if project == nil {
+					project = p
+				} else if project != p {
+					mixed = true
 				}
+			} else if !xgobuild.IsSourceExt(m[2]) && !slices.Contains(d.config.SourceExtensions, m[2]) {
+				continue
 			}
+			lines[file.PositionFor(comment.Pos(), false).Line+1] = location{name, line}
 		}
 	}
+	// Mixed projects share source mapping but have no common receiver layout.
+	if mixed {
+		return lines, classLayout{}
+	}
+	return lines, layoutFor(project, d.config.TrustSerialHost)
 }
 
 // Walk the local functions whose SSA can run in the interpreter. The host
@@ -118,7 +153,7 @@ func scriptFunctions(pkg *ssa.Package) map[*ssa.Function]bool {
 			visit(child)
 		}
 		var operands [8]*ssa.Value
-		for instr := range instructions(fn) {
+		for instr := range ssautil.Instructions(fn) {
 			for _, operand := range instr.Operands(operands[:0]) {
 				callee, ok := (*operand).(*ssa.Function)
 				// Instances and bound methods have no SSA package. Their
@@ -129,18 +164,7 @@ func scriptFunctions(pkg *ssa.Package) map[*ssa.Function]bool {
 			}
 		}
 	}
-	for _, member := range pkg.Members {
-		switch m := member.(type) {
-		case *ssa.Function:
-			visit(m)
-		case *ssa.Type:
-			if named, ok := m.Type().(*types.Named); ok {
-				for method := range named.Methods() {
-					visit(pkg.Prog.FuncValue(method))
-				}
-			}
-		}
-	}
+	ssautil.VisitFunctionRoots(pkg, visit)
 	// An interface call has no concrete function operand. Its receiver's
 	// runtime method set supplies the implementation, including generic instances.
 	for _, typ := range pkg.Prog.RuntimeTypes() {
@@ -169,7 +193,7 @@ func bindStatements(entries map[token.Pos]location, pkg *ssa.Package, layout cla
 	classes := inspectClasses(pkg, all, layout)
 	for fn := range all {
 		var f *scriptFunction
-		for instruction := range instructions(fn) {
+		for instruction := range ssautil.Instructions(fn) {
 			call, ok := instruction.(*ssa.Call)
 			if !ok {
 				continue
@@ -218,7 +242,7 @@ func inspectFunction(fn *ssa.Function, immutable map[token.Pos]bool, classes scr
 		memory[v.Pos()] = true
 	}
 	var lastRef *ssa.DebugRef
-	for inst := range instructions(fn) {
+	for inst := range ssautil.Instructions(fn) {
 		switch v := inst.(type) {
 		case *ssa.Alloc:
 			memory[v.Pos()] = true

@@ -23,42 +23,29 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/goplus/ixgo/internal/ssautil"
 	"github.com/goplus/mod/modfile"
 	"golang.org/x/tools/go/ssa"
 )
 
-// Only the first project package supplies class bases. Additional
-// packages are inline imports and do not inherit the host's trust.
+// Additional imports in a classfile project are not framework bases and do
+// not inherit its trust. Use only the first package to recognize receivers.
 type classLayout struct {
-	pkgPath, project string
-	works            map[string]bool // work base name to whether the project embeds its instances
-	serial           bool
+	pkgPath string
+	project *modfile.Project
+	serial  bool
 }
 
-func (d *Debugger) configureProject(project *modfile.Project, serial bool) {
-	d.extensions = append(d.extensions, project.Ext)
-	layout := &d.classes
-	layout.serial = serial
-	if len(project.PkgPaths) > 0 {
-		layout.pkgPath = project.PkgPaths[0]
+func layoutFor(p *modfile.Project, serial bool) classLayout {
+	if p == nil || len(p.PkgPaths) == 0 {
+		return classLayout{}
 	}
-	layout.project = strings.TrimPrefix(project.Class, "*")
-	layout.works = make(map[string]bool, len(project.Works))
-	for _, work := range project.Works {
-		if work == nil {
-			continue
-		}
-		d.extensions = append(d.extensions, work.Ext)
-		if !project.Flat {
-			layout.works[strings.TrimPrefix(work.Class, "*")] = work.Embedded
-		}
-	}
+	return classLayout{p.PkgPaths[0], p, serial}
 }
 
-// Select fields by SSA type without traversing the host implementation.
 type scriptClass struct {
-	work, embedded bool
-	fields         []classField
+	work   *modfile.Class // nil for the project itself
+	fields []classField
 }
 
 type classField struct {
@@ -84,73 +71,94 @@ func methodReceiver(fn *ssa.Function) *types.Var {
 	return fn.Signature.Recv()
 }
 
+// XGo embeds the framework base first. Never traverse its implementation.
+func (l classLayout) class(n *types.Named) *scriptClass {
+	st, ok := n.Underlying().(*types.Struct)
+	if !ok || st.NumFields() == 0 || !st.Field(0).Embedded() {
+		return nil
+	}
+	base := namedBase(st.Field(0).Type())
+	if base == nil || base.Obj().Pkg() == nil || base.Obj().Pkg().Path() != l.pkgPath {
+		return nil
+	}
+	name := base.Obj().Name()
+	if name == strings.TrimPrefix(l.project.Class, "*") {
+		return &scriptClass{}
+	}
+	if !l.project.Flat {
+		for _, w := range l.project.Works {
+			if w != nil && name == strings.TrimPrefix(w.Class, "*") {
+				return &scriptClass{work: w}
+			}
+		}
+	}
+	return nil
+}
+
 func inspectClasses(pkg *ssa.Package, funcs map[*ssa.Function]bool, layout classLayout) scriptClasses {
 	if layout.pkgPath == "" {
 		return nil
 	}
 	classes := make(scriptClasses)
 	for _, member := range pkg.Members {
-		n, ok := member.Type().(*types.Named)
-		if !ok {
-			continue
-		}
-		st, ok := n.Underlying().(*types.Struct)
-		if !ok || st.NumFields() == 0 || !st.Field(0).Embedded() {
-			continue
-		}
-		host := namedBase(st.Field(0).Type())
-		if host == nil || host.Obj().Pkg() == nil || host.Obj().Pkg().Path() != layout.pkgPath {
-			continue
-		}
-		name := host.Obj().Name()
-		if name == layout.project {
-			classes[n] = &scriptClass{}
-		} else if embedded, ok := layout.works[name]; ok {
-			classes[n] = &scriptClass{work: true, embedded: embedded}
+		if n, ok := member.Type().(*types.Named); ok {
+			if class := layout.class(n); class != nil {
+				classes[n] = class
+			}
 		}
 	}
-	if len(classes) == 0 {
-		return nil
-	}
-
 	var escaped map[*types.Var]bool
-	if layout.serial {
+	if len(classes) != 0 && layout.serial {
 		escaped = escapedClassFields(pkg, funcs, layout.pkgPath)
 	}
 	for n, c := range classes {
-		st := n.Underlying().(*types.Struct)
-		// Consider declarations on the receiver and on its embedded project.
-		// LookupFieldOrMethod resolves shadowing and yields the reflection
-		// index, including the optional project pointer.
-		collect := func(owner *types.Struct, project bool) {
-			for field := range owner.Fields() {
-				if field.Embedded() || field.Name() == "_" {
+		classes.collect(n, n, escaped)
+		if c.work != nil {
+			for field := range n.Underlying().(*types.Struct).Fields() {
+				if !field.Embedded() {
 					continue
 				}
-				link := namedBase(field.Type())
-				_, ptr := types.Unalias(field.Type()).(*types.Pointer)
-				if project && ptr && classes[link] != nil && classes[link].embedded && field.Name() == link.Obj().Name() {
-					continue // generated project link to a work class
+				base := namedBase(field.Type())
+				if parent := classes[base]; parent != nil && parent.work == nil {
+					classes.collect(n, base, escaped)
 				}
-				obj, index, _ := types.LookupFieldOrMethod(n, true, pkg.Pkg, field.Name())
-				if obj == field {
-					if escaped == nil || escaped[field] || escaped[st.Field(index[0])] {
-						index = nil
-					}
-					c.fields = append(c.fields, classField{field.Name(), shortText(field.Type().String()), index})
-				}
-			}
-		}
-		collect(st, !c.work)
-		for embed := range st.Fields() {
-			project := namedBase(embed.Type())
-			if c.work && embed.Embedded() && classes[project] != nil && !classes[project].work {
-				collect(project.Underlying().(*types.Struct), true)
 			}
 		}
 		slices.SortFunc(c.fields, func(a, b classField) int { return strings.Compare(a.name, b.name) })
 	}
 	return classes
+}
+
+// Resolve names from the actual receiver so shadowed project fields disappear
+// and reflection indices include the embedded project pointer when needed.
+func (classes scriptClasses) collect(receiver, owner *types.Named, escaped map[*types.Var]bool) {
+	c := classes[receiver]
+	st := receiver.Underlying().(*types.Struct)
+	for field := range owner.Underlying().(*types.Struct).Fields() {
+		if field.Embedded() || field.Name() == "_" {
+			continue
+		}
+		if classes[owner].work == nil && classes.generatedLink(field) {
+			continue
+		}
+		obj, index, _ := types.LookupFieldOrMethod(receiver, true, receiver.Obj().Pkg(), field.Name())
+		if obj != field {
+			continue
+		}
+		if escaped == nil || escaped[field] || escaped[st.Field(index[0])] {
+			index = nil
+		}
+		c.fields = append(c.fields, classField{field.Name(), shortText(field.Type().String()), index})
+	}
+}
+
+func (classes scriptClasses) generatedLink(field *types.Var) bool {
+	if _, ok := types.Unalias(field.Type()).(*types.Pointer); !ok {
+		return false
+	}
+	link := namedBase(field.Type())
+	c := classes[link]
+	return c != nil && c.work != nil && c.work.Embedded && field.Name() == link.Obj().Name()
 }
 
 // Even a serial host cannot prevent scripts from sharing memory via
@@ -161,7 +169,7 @@ func escapedClassFields(pkg *ssa.Package, funcs map[*ssa.Function]bool, framewor
 	escaped := make(map[*types.Var]bool)
 	var operands [8]*ssa.Value
 	for fn := range funcs {
-		for ins := range instructions(fn) {
+		for ins := range ssautil.Instructions(fn) {
 			for _, op := range ins.Operands(operands[:0]) {
 				if g, ok := (*op).(*ssa.Global); ok && g.Pkg != pkg && mayPublish(g, ins) {
 					// Imported storage can publish a script pointer or callback.
@@ -188,18 +196,20 @@ func escapedClassFields(pkg *ssa.Package, funcs map[*ssa.Function]bool, framewor
 
 // Loading or storing through the address leaves the field with its owner.
 func fieldAddressEscapes(addr *ssa.FieldAddr) bool {
-	return slices.ContainsFunc(*addr.Referrers(), func(ins ssa.Instruction) bool {
+	for ins := range ssautil.NonDebugReferrers(addr) {
 		switch use := ins.(type) {
-		case *ssa.DebugRef:
-			return false
 		case *ssa.UnOp:
-			return use.Op != token.MUL
+			if use.Op == token.MUL {
+				continue
+			}
 		case *ssa.Store:
-			return !storesOnlyThrough(use, addr)
-		default:
-			return true
+			if storesOnlyThrough(use, addr) {
+				continue
+			}
 		}
-	})
+		return true
+	}
+	return false
 }
 
 func serialCall(ins ssa.CallInstruction, funcs map[*ssa.Function]bool, framework string) bool {

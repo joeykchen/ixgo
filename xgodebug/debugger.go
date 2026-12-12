@@ -17,20 +17,23 @@
 // Package xgodebug provides statement breakpoints, stepping and bounded
 // variable snapshots for XGo programs interpreted by ixgo.
 //
-// Install [Debugger.Debug], [Debugger.Enter] and [Debugger.Leave] on the ixgo
-// context before calling [Debugger.LoadScript] with the generated Go source.
-// Call the returned bind function after any SSA optimization and before
-// execution. Unbind before replacing or tearing down the program. Close
-// ends the session permanently.
+// Use [Debugger.RunFile] for a single XGo file. Hosts with their own build
+// pipeline can [Install] the hooks before [Debugger.LoadScript], then bind
+// the optimized program once compilation succeeds. Unbind before replacing
+// the program. Close ends the session permanently.
 package xgodebug
 
 import (
+	"context"
 	"go/token"
 	"go/types"
+	"maps"
+	"path/filepath"
 	"slices"
 	"sync"
 
 	"github.com/goplus/ixgo"
+	"github.com/goplus/ixgo/xgobuild"
 	"github.com/goplus/ixgo/xgodebug/model"
 	"github.com/goplus/mod/modfile"
 	"golang.org/x/tools/go/ssa"
@@ -51,13 +54,16 @@ type Variable = model.Variable
 // Config describes the source files, class layout and callbacks for one
 // debugger. All hooks are optional and run without the debugger lock.
 type Config struct {
-	// Project is the classfile configuration used by xgobuild. Its source
-	// extensions and class bases are copied when the debugger is created.
-	// Leave it nil for ordinary XGo programs.
+	// SourceRoot converts absolute source paths inside this directory to
+	// relative paths. RunFile defaults to the directory of an absolute input.
+	SourceRoot string
+
+	// Project supplies the classfile definition of a single framework.
+	// When omitted, the debugger uses xgobuild's registered projects.
 	Project *modfile.Project
 
 	// SourceExtensions adds file suffixes (including the leading dot)
-	// to the project extensions and the built-in .xgo, .gox and .gop.
+	// for generated source maps outside the compiler's registered file types.
 	SourceExtensions []string
 
 	// TrustSerialHost permits reading class fields if the host serializes
@@ -85,12 +91,7 @@ type Config struct {
 // A stop suspends the goroutine that hit it. Other goroutines continue
 // running and queue behind the current stop if they hit a breakpoint.
 type Debugger struct {
-	extensions []string
-	classes    classLayout
-	onLoad     func(map[string][]int)
-	onStop     func(Stop, <-chan struct{})
-	pause      func() func()
-
+	config      Config
 	mu          sync.Mutex
 	breakpoints map[location]bool
 	functions   map[*ssa.Function]*scriptFunction
@@ -110,16 +111,87 @@ type pause struct {
 
 // New starts a session without any breakpoints.
 func New(config Config) *Debugger {
-	d := &Debugger{
-		extensions: slices.Clone(config.SourceExtensions),
-		onLoad:     config.OnLoad,
-		onStop:     config.OnStop,
-		pause:      config.Pause,
-	}
+	config.SourceExtensions = slices.Clone(config.SourceExtensions)
 	if config.Project != nil {
-		d.configureProject(config.Project, config.TrustSerialHost)
+		p := *config.Project
+		p.PkgPaths = slices.Clone(p.PkgPaths)
+		p.Works = cloneEntries(p.Works)
+		p.Import = cloneEntries(p.Import)
+		p.AutoLambdas = maps.Clone(p.AutoLambdas)
+		config.Project = &p
 	}
-	return d
+	return &Debugger{config: config}
+}
+
+// Class and import entries in a modfile.Project are mutable pointers.
+func cloneEntries[T any](src []*T) []*T {
+	entries := slices.Clone(src)
+	for i, entry := range entries {
+		if entry != nil {
+			value := *entry
+			entries[i] = &value
+		}
+	}
+	return entries
+}
+
+// Observer receives expression events during interpreted execution.
+type Observer interface {
+	Debug(*ixgo.DebugInfo)
+}
+
+// Install enables debug metadata and registers the observer before loading
+// source. An observer implementing Enter and Leave also receives function
+// events. This leaves any execution tracker on ctx in place.
+func Install(ctx *ixgo.Context, observer Observer) {
+	ctx.SetDebug(observer.Debug)
+	if hooks, ok := observer.(interface {
+		Enter(*ixgo.FuncInfo)
+		Leave(*ixgo.FuncInfo)
+	}); ok {
+		ctx.SetFuncHook(hooks.Enter, hooks.Leave)
+	}
+}
+
+// RunFile builds and runs one XGo file on a dedicated context, replacing
+// its debug and function hooks. Breakpoints survive subsequent runs.
+func (d *Debugger) RunFile(ctx *ixgo.Context, filename string, src any, args []string) (int, error) {
+	Install(ctx, d)
+	compiler := xgobuild.NewContext(ctx)
+	compiler.LookupClass = d.lookupClass
+	source, err := compiler.BuildFile(filename, src)
+	if err != nil {
+		return 2, err
+	}
+	root := d.config.SourceRoot
+	if root == "" && filepath.IsAbs(filename) {
+		root = filepath.Dir(filename)
+	}
+	pkg, bind, err := d.loadScript(ctx, source, root)
+	if err != nil {
+		return 2, err
+	}
+	interp, err := ctx.NewInterp(pkg)
+	if err != nil {
+		return 2, err
+	}
+	defer interp.UnsafeRelease()
+	defer d.Unbind()
+	bind()
+	if run := ctx.RunContext; run != nil {
+		// Abort alone cannot wake an interpreter waiting at a breakpoint.
+		// A late cancellation must never release the next program.
+		stop := context.AfterFunc(run, func() {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.pkg == pkg.Pkg {
+				interp.Abort()
+				d.unbindLocked()
+			}
+		})
+		defer stop()
+	}
+	return ctx.RunInterp(interp, filename, args)
 }
 
 // SetBreakpoints replaces the complete set of source paths and line numbers.
@@ -235,8 +307,8 @@ func (d *Debugger) unbindLocked() {
 	d.pkg = nil
 }
 
-func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location) {
-	functions, locations := bindStatements(entries, pkg, d.classes)
+func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location, layout classLayout) {
+	functions, locations := bindStatements(entries, pkg, layout)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -247,7 +319,7 @@ func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location) {
 	d.pkg = pkg.Pkg
 	d.stacks = make(map[uint64]*invocation)
 	d.mu.Unlock()
-	if load := d.onLoad; load != nil {
+	if load := d.config.OnLoad; load != nil {
 		load(locations)
 	}
 }
@@ -307,13 +379,13 @@ func (d *Debugger) statement(site int) {
 		return
 	}
 	reason := d.stopReasonLocked(loc, id, frame)
-	if reason == "" || d.onStop == nil {
+	if reason == "" || d.config.OnStop == nil {
 		d.mu.Unlock()
 		return
 	}
 	// Count all waits as one suspension. Recheck the hit after each unlock
 	// because a breakpoint or the entire binding can disappear meanwhile.
-	if pause := d.pause; pause != nil {
+	if pause := d.config.Pause; pause != nil {
 		d.mu.Unlock()
 		defer pause()()
 		d.mu.Lock()
@@ -341,7 +413,7 @@ func (d *Debugger) statement(site int) {
 	case <-p.resume:
 		return
 	default:
-		d.onStop(stop, p.resume)
+		d.config.OnStop(stop, p.resume)
 		<-p.resume
 	}
 }

@@ -46,15 +46,20 @@ const caseValue = "$xgoCaseValue"
 // LoadScript instruments the debug program. The returned callback binds only
 // the entries that survive SSA construction and any subsequent optimization.
 func (d *Debugger) LoadScript(ctx *ixgo.Context, source []byte) (*ssa.Package, func(), error) {
+	return d.loadScript(ctx, source, d.config.SourceRoot)
+}
+
+func (d *Debugger) loadScript(ctx *ixgo.Context, source []byte, root string) (*ssa.Package, func(), error) {
 	file, err := ctx.ParseFile("main.go", source)
 	if err != nil {
 		return nil, nil, err
 	}
 	physical := ctx.FileSet.File(file.Pos())
-	m := statementBuilder{file: physical, lines: sourceLines(physical, file.Comments, d.extensions)}
+	lines, layout := d.sourceLines(physical, file.Comments, root)
+	m := statementBuilder{file: physical, lines: lines}
 	if len(m.lines) > 0 {
 		m.entries = make(map[token.Pos]location)
-		m.instrument(file, d.classes.pkgPath)
+		m.instrument(file, layout.pkgPath)
 	}
 	if len(m.entries) > 0 {
 		if ctx.SourcePackage(statementPackage) == nil {
@@ -80,7 +85,7 @@ func (d *Debugger) LoadScript(ctx *ixgo.Context, source []byte) (*ssa.Package, f
 		return nil, nil, err
 	}
 	entries := m.entries
-	return pkg, func() { d.bind(pkg, entries) }, nil
+	return pkg, func() { d.bind(pkg, entries, layout) }, nil
 }
 
 func checkTypeSwitchGuards(ctx *ixgo.Context, file *ast.File, source []byte) error {

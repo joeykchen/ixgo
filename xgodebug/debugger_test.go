@@ -17,8 +17,11 @@
 package xgodebug
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"go/token"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"testing"
@@ -27,19 +30,15 @@ import (
 	"github.com/goplus/ixgo"
 	_ "github.com/goplus/ixgo/pkg/strings"
 	"github.com/goplus/ixgo/xgobuild"
+	_ "github.com/goplus/ixgo/xgobuild/pkg/gsh"
 )
 
 func ExampleNew() {
-	ctx := ixgo.NewContext(0)
-	source, err := xgobuild.BuildFile(ctx, "main.xgo", `package main
+	const src = `package main
 func main() {
     x := 1
     x++
-}`)
-	if err != nil {
-		panic(err)
-	}
-
+}`
 	var d *Debugger
 	d = New(Config{
 		OnStop: func(stop Stop, resumed <-chan struct{}) {
@@ -49,15 +48,8 @@ func main() {
 		},
 	})
 	defer d.Close()
-	ctx.SetDebug(d.Debug)
-	ctx.SetFuncHook(d.Enter, d.Leave)
 	d.SetBreakpoints(map[string][]int{"main.xgo": {3}})
-	pkg, bind, err := d.LoadScript(ctx, source)
-	if err != nil {
-		panic(err)
-	}
-	bind()
-	if _, err := ctx.RunPkg(pkg, "main.go", nil); err != nil {
+	if _, err := d.RunFile(ixgo.NewContext(0), "main.xgo", src, nil); err != nil {
 		panic(err)
 	}
 	// Output:
@@ -93,8 +85,7 @@ func prepareScript(t *testing.T, ctx *ixgo.Context, source string, config Config
 	}
 	s.Debugger = New(config)
 	t.Cleanup(s.Close)
-	ctx.SetDebug(s.Debug)
-	ctx.SetFuncHook(s.Enter, s.Leave)
+	Install(ctx, s)
 	s.load(ctx, source)
 	return s
 }
@@ -290,6 +281,114 @@ func TestReleaseAndRebind(t *testing.T) {
 			s.SetBreakpoints(nil)
 			s.continueToExit()
 		})
+	}
+}
+
+func TestRunFileSources(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		name, root, filename, source string
+	}{
+		{"registered class", "", "example.gsh", "example.gsh"},
+		{"absolute", "", filepath.Join(root, "folder", "main.xgo"), "main.xgo"},
+		{"project root", root, filepath.Join(root, "folder", "main.xgo"), "folder/main.xgo"},
+		{"outside root", root, filepath.Join(root+"-other", "main.xgo"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var locations map[string][]int
+			var stops []int
+			var d *Debugger
+			d = New(Config{
+				SourceRoot: tc.root,
+				OnLoad:     func(lines map[string][]int) { locations = lines },
+				OnStop: func(stop Stop, _ <-chan struct{}) {
+					f := stop.Frames[0]
+					if f.Source != tc.source {
+						t.Errorf("source = %q", f.Source)
+					}
+					stops = append(stops, f.Line)
+					d.Resume(StepOver)
+				},
+			})
+			defer d.Close()
+			d.SetBreakpoints(map[string][]int{tc.source: {1}})
+			if _, err := d.RunFile(ixgo.NewContext(0), tc.filename, "n := 1\nn++\n", nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.source == "" {
+				if len(locations) != 0 || len(stops) != 0 {
+					t.Fatalf("outside root: %v %v", locations, stops)
+				}
+			} else if !slices.Equal(locations[tc.source], []int{1, 2}) || !slices.Equal(stops, []int{1, 2}) {
+				t.Fatalf("locations %v, stops %v", locations, stops)
+			}
+			if d.functions != nil {
+				t.Fatal("RunFile retained finished program")
+			}
+		})
+	}
+}
+
+func TestRunFileCancelAndReuse(t *testing.T) {
+	ctx := ixgo.NewContext(0)
+	var cancel context.CancelFunc
+	ctx.RunContext, cancel = context.WithCancel(t.Context())
+	defer cancel()
+	project := &xgobuild.Project{Ext: ".local", Class: "App", PkgPaths: []string{"github.com/qiniu/x/gsh"}}
+	var d *Debugger
+	var stops int
+	d = New(Config{
+		Project: project,
+		OnStop: func(stop Stop, resumed <-chan struct{}) {
+			stops++
+			if stops == 1 {
+				cancel()
+				return
+			}
+			d.Resume(Continue)
+		},
+	})
+	defer d.Close()
+	project.Ext = ".changed"
+	project.PkgPaths[0] = "other"
+	const src = "n := 1\nn++\n"
+	d.SetBreakpoints(map[string][]int{"main.local": {1}})
+	if _, err := d.RunFile(ctx, "main.local", src, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel while stopped: %v", err)
+	}
+	ctx.RunContext = nil
+	if _, err := d.RunFile(ctx, "main.local", src, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stops != 2 {
+		t.Fatalf("got %d stops across two runs", stops)
+	}
+	if _, ok := xgobuild.LookupClass(".local"); ok {
+		t.Fatal("debugger registered a private project globally")
+	}
+}
+
+func TestSourceProjectSelection(t *testing.T) {
+	ctx := ixgo.NewContext(0)
+	file, err := ctx.ParseFile("main.go", `package main
+//line suite/Case_test.gox:2
+var a int
+//line task.gsh:3
+var b int`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	physical := ctx.FileSet.File(file.Pos())
+	d := New(Config{TrustSerialHost: true})
+	lines, layout := d.sourceLines(physical, file.Comments, "")
+	if len(lines) != 2 || layout.project != nil {
+		t.Fatalf("mixed frameworks must keep both locations without sharing fields: %v %+v", lines, layout)
+	}
+	project, _ := xgobuild.LookupClass("_test.gox")
+	d = New(Config{Project: project})
+	lines, layout = d.sourceLines(physical, file.Comments, "")
+	if len(lines) != 1 || lines[3].source != "suite/Case_test.gox" || layout.project == nil {
+		t.Fatalf("scoped project: %v %+v", lines, layout)
 	}
 }
 

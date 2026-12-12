@@ -19,6 +19,7 @@ package xgodebug
 import (
 	"go/token"
 
+	"github.com/goplus/ixgo/internal/ssautil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -52,9 +53,9 @@ func localUses(v ssa.Value, seen map[ssa.Value]bool) bool {
 		return true
 	}
 	seen[v] = true
-	for _, use := range *v.Referrers() {
+	for use := range ssautil.NonDebugReferrers(v) {
 		switch op := use.(type) {
-		case *ssa.DebugRef, *ssa.Lookup, *ssa.Index, *ssa.Range, *ssa.BinOp:
+		case *ssa.Lookup, *ssa.Index, *ssa.Range, *ssa.BinOp:
 		case *ssa.UnOp:
 			if op.Op != token.MUL {
 				return false
@@ -151,9 +152,8 @@ func immutableCaptures(functions map[*ssa.Function]bool) map[token.Pos]bool {
 }
 
 func onlyReadsCell(cell ssa.Value, init *ssa.Store, functions map[*ssa.Function]bool) bool {
-	for _, use := range *cell.Referrers() {
+	for use := range ssautil.NonDebugReferrers(cell) {
 		switch op := use.(type) {
-		case *ssa.DebugRef:
 		case *ssa.UnOp:
 			if op.Op != token.MUL {
 				return false
