@@ -112,12 +112,12 @@ func main() { count(%s) }`
 	}
 }
 
-func TestForWithoutConditionHeaderScope(t *testing.T) {
+func TestLoopHeaderScope(t *testing.T) {
 	const script = `package main
 var sink int
 func main() {
  i := 99
- for i := 0; ; i++ {
+ %s {
   sink = i
   if i < 2 {
    continue
@@ -126,14 +126,45 @@ func main() {
  }
  sink = i
 }`
-	s := breakInXGo(t, script, 5, 12)
-	for i, want := range []string{"99", "1", "2"} {
+	// A function literal can move the condition or opening brace to a
+	// different generated line. Only the initial stop sees the outer i.
+	for _, header := range []string{
+		"for i := 0; ; i++",
+		"for i := func() int {\n return 0\n }(); i < 3; i++",
+		"for _, i := range func() []int {\n return []int{0, 1, 2}\n }()",
+	} {
+		t.Run(header, func(t *testing.T) {
+			body := 6 + strings.Count(header, "\n")
+			s := breakInXGo(t, fmt.Sprintf(script, header), 5, body+6)
+			for i, want := range []string{"99", "1", "2"} {
+				checkFrameValue(t, s.expectStop("main.xgo", 5, "breakpoint"), "i", want)
+				checkFrameValue(t, s.step(StepOver, "main.xgo", body), "i", strconv.Itoa(i))
+				s.Resume(Continue)
+			}
+			checkFrameValue(t, s.expectStop("main.xgo", body+6, "breakpoint"), "i", "99")
+			s.continueToExit()
+		})
+	}
+}
+
+func TestLoopWithOnlyConditionMapped(t *testing.T) {
+	s := startScript(t, `package main
+var sink int
+func main() {
+ i := 99
+ for i := 0;
+  //line main.xgo:5
+  i < 2; i++ {
+  sink = i
+ }
+ sink = i
+}`)
+	s.breakAt("main.xgo", 5)
+	for _, want := range []string{"99", "1", "2"} {
 		checkFrameValue(t, s.expectStop("main.xgo", 5, "breakpoint"), "i", want)
-		checkFrameValue(t, s.step(StepOver, "main.xgo", 6), "i", strconv.Itoa(i))
 		s.Resume(Continue)
 	}
-	checkFrameValue(t, s.expectStop("main.xgo", 12, "breakpoint"), "i", "99")
-	s.continueToExit()
+	s.wait()
 }
 
 func TestObserveCallOperandsAtFirstExecutablePoint(t *testing.T) {

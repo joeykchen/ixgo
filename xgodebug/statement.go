@@ -300,7 +300,7 @@ func (f *functionStatements) appendStatement(out []ast.Stmt, stmt ast.Stmt, prev
 	loc := f.loc(pos)
 	switch s := stmt.(type) {
 	case *ast.ForStmt, *ast.RangeStmt:
-		loop, loc := f.loop(stmt, target, previous)
+		loop, loc := f.loop(stmt, target, loc, previous)
 		return append(out, loop), loc
 	case *ast.BlockStmt:
 		s.List = f.list(s.List, previous)
@@ -374,36 +374,26 @@ func (f *functionStatements) clauses(body *ast.BlockStmt, loc location) {
 	}
 }
 
-// XGo can place the source directive between 'for' and its header.
-// Look for the first mapped part of the header and the repeat site.
-func (f *functionStatements) loopPositions(stmt ast.Stmt) (pos, again token.Pos, body *ast.BlockStmt) {
-	pos = stmt.Pos()
-	switch s := stmt.(type) {
-	case *ast.ForStmt:
-		body = s.Body
-		if s.Init != nil && f.loc(pos).source == "" {
-			pos = s.Init.Pos()
+// Display the first mapped part of the header on every visit. The lexical
+// position starts at 'for', before the initializer or iterable is evaluated.
+func (f *functionStatements) loop(stmt, target ast.Stmt, loc, previous location) (ast.Stmt, location) {
+	var body *ast.BlockStmt
+	forLoop, _ := stmt.(*ast.ForStmt)
+	if forLoop != nil {
+		body = forLoop.Body
+		if loc.source == "" && forLoop.Init != nil {
+			loc = f.loc(forLoop.Init.Pos())
 		}
-		if s.Cond != nil {
-			again = s.Cond.Pos()
-			if f.loc(pos).source == "" {
-				pos = again
-			}
+		if loc.source == "" && forLoop.Cond != nil {
+			loc = f.loc(forLoop.Cond.Pos())
 		}
-	case *ast.RangeStmt:
-		body, again = s.Body, s.Body.Lbrace
-		if f.loc(pos).source == "" {
-			pos = s.Range
+	} else {
+		r := stmt.(*ast.RangeStmt)
+		body = r.Body
+		if loc.source == "" {
+			loc = f.loc(r.Range)
 		}
 	}
-	return pos, again, body
-}
-
-// Visit the header before evaluating init or the iterable. Later visits
-// happen at each condition check or successful range iteration.
-func (f *functionStatements) loop(stmt, target ast.Stmt, previous location) (ast.Stmt, location) {
-	pos, again, body := f.loopPositions(stmt)
-	loc := f.loc(pos)
 	body.List = f.list(body.List, loc)
 	if loc.source == "" {
 		return target, loc
@@ -412,11 +402,11 @@ func (f *functionStatements) loop(stmt, target ast.Stmt, previous location) (ast
 	// can shadow true, false and bool, including a loop condition of a defined type.
 	var initial ast.Expr = markerMember("True")
 	if loc != previous {
-		initial = f.entry(pos, loc)
+		initial = f.entry(stmt.Pos(), loc)
 	}
 	var prologue []ast.Stmt
 	before := []ast.Stmt{assignment(firstVisit, token.DEFINE, initial)}
-	if _, ranged := stmt.(*ast.RangeStmt); ranged {
+	if forLoop == nil {
 		// A range-over-func yield captures this invocation's first-visit
 		// flag. Observe its address on both sides to identify its caller,
 		// including when an iterator reenters the same source loop.
@@ -426,19 +416,15 @@ func (f *functionStatements) loop(stmt, target ast.Stmt, previous location) (ast
 		before = append(before, cell())
 		prologue = append(prologue, cell())
 	}
-	if !again.IsValid() {
-		// A for without a condition repeats at the body, after init and post.
-		// Resolve loop variables there while reporting the original header line.
-		again = body.Lbrace
-	} else if f.loc(again) != loc {
-		again = pos
-	}
-	repeat := f.entry(again, loc)
-	if s, ok := stmt.(*ast.ForStmt); ok && s.Cond != nil {
+	// On later visits the loop variables are in scope, even when the
+	// condition or opening brace has no source directive of its own.
+	if forLoop != nil && forLoop.Cond != nil {
+		repeat := f.entry(forLoop.Cond.Pos(), loc)
 		check := &ast.BinaryExpr{X: ast.NewIdent(firstVisit), Op: token.LOR, Y: repeat}
-		test := &ast.BinaryExpr{X: s.Cond, Op: token.EQL, Y: markerMember("True")}
-		s.Cond = &ast.BinaryExpr{X: check, Op: token.LAND, Y: test}
+		test := &ast.BinaryExpr{X: forLoop.Cond, Op: token.EQL, Y: markerMember("True")}
+		forLoop.Cond = &ast.BinaryExpr{X: check, Op: token.LAND, Y: test}
 	} else {
+		repeat := f.entry(body.Lbrace, loc)
 		check := &ast.IfStmt{
 			Cond: &ast.UnaryExpr{Op: token.NOT, X: ast.NewIdent(firstVisit)},
 			Body: &ast.BlockStmt{List: []ast.Stmt{&ast.ExprStmt{X: repeat}}},
@@ -447,5 +433,5 @@ func (f *functionStatements) loop(stmt, target ast.Stmt, previous location) (ast
 	}
 	prologue = append(prologue, assignment(firstVisit, token.ASSIGN, markerMember("False")))
 	body.List = append(prologue, body.List...)
-	return &ast.BlockStmt{Lbrace: pos, List: append(before, target), Rbrace: target.End() - 1}, loc
+	return &ast.BlockStmt{Lbrace: stmt.Pos(), List: append(before, target), Rbrace: target.End() - 1}, loc
 }
