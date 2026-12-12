@@ -86,8 +86,8 @@ type Config struct {
 	Pause func() func()
 }
 
-// Debugger tracks one program at a time. Breakpoint changes, resume and
-// shutdown are safe to call from another goroutine or from a callback.
+// Debugger tracks one program at a time. Breakpoint changes, pause, resume
+// and shutdown are safe to call from another goroutine or from a callback.
 // A stop suspends the goroutine that hit it. Other goroutines continue
 // running and queue behind the current stop if they hit a breakpoint.
 type Debugger struct {
@@ -101,13 +101,13 @@ type Debugger struct {
 	closed      bool
 }
 
-// Only one goroutine can be stopped or stepping. A stop has a resumed
-// channel, a step has a command, and the zero value runs freely.
+// A pending command is either a pause on any goroutine or a step from
+// one invocation. A suspended invocation holds a channel instead.
 type runControl struct {
 	goroutine uint64
 	origin    *invocation
 	resumed   chan struct{}
-	step      string
+	command   string
 }
 
 func (c *runControl) reset() {
@@ -218,6 +218,17 @@ func (d *Debugger) SetBreakpoints(points map[string][]int) {
 	}
 }
 
+// Pause requests a stop before the next executable statement of the bound
+// program, replacing any pending step. A breakpoint there takes precedence.
+// Repeated requests and requests while stopped or unbound have no effect.
+func (d *Debugger) Pause() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pkg != nil && d.control.resumed == nil {
+		d.control = runControl{command: model.Pause}
+	}
+}
+
 // Resume continues a stop or starts a step. Unknown commands and commands
 // received while running are ignored.
 func (d *Debugger) Resume(command string) {
@@ -232,7 +243,7 @@ func (d *Debugger) Resume(command string) {
 	}
 	d.control.reset()
 	if command != Continue {
-		d.control = runControl{goroutine: paused.goroutine, origin: paused.origin, step: command}
+		d.control = runControl{goroutine: paused.goroutine, origin: paused.origin, command: command}
 	}
 }
 
@@ -282,7 +293,7 @@ func (d *Debugger) Leave(info *ixgo.FuncInfo) {
 		return
 	}
 	delete(d.stackTops, id)
-	if d.control.step != "" && d.control.goroutine == id {
+	if d.control.goroutine == id && d.control.command != "" {
 		d.control.reset()
 	}
 }
@@ -339,13 +350,13 @@ func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location, layout
 }
 
 func (d *Debugger) stopReasonLocked(loc location, id uint64, current *invocation) string {
-	if d.stackTops[id] != current {
-		return ""
-	}
-	if d.breakpoints[loc] {
+	c := &d.control
+	switch {
+	case d.breakpoints[loc]:
 		return "breakpoint"
-	}
-	if c := &d.control; c.step != "" && c.goroutine == id && current.completesStep(c.step, c.origin) {
+	case c.command == model.Pause:
+		return model.Pause
+	case c.command != "" && c.goroutine == id && current.completesStep(c.command, c.origin):
 		return "step"
 	}
 	return ""
@@ -384,6 +395,10 @@ func (d *Debugger) statement(site int) {
 			<-wait
 		}
 		d.mu.Lock()
+		if d.stackTops[id] != frame {
+			d.mu.Unlock()
+			return
+		}
 	}
 
 	resumed := make(chan struct{})

@@ -234,6 +234,35 @@ func TestResumeFromStopCallback(t *testing.T) {
 	}
 }
 
+func TestPauseAtNextStatement(t *testing.T) {
+	s := startScript(t, twoStatements)
+	s.Pause()
+	s.Pause()
+	go s.run()
+	s.expectStop("main.xgo", 1, "pause")
+	s.Pause() // A request at an existing stop must not survive resume.
+	s.step(StepOver, "main.xgo", 2)
+	s.continueToExit()
+}
+
+func TestPauseInterruptsStep(t *testing.T) {
+	var s *testSession
+	var reasons []string
+	s = prepareScript(t, ixgo.NewContext(0), twoStatements, Config{
+		OnStop: func(stop Stop, _ <-chan struct{}) {
+			reasons = append(reasons, stop.Reason)
+			s.Resume(StepOut)
+			s.Pause()
+		},
+	})
+	s.Pause()
+	s.breakAt("main.xgo", 1)
+	s.wait()
+	if !slices.Equal(reasons, []string{"breakpoint", "pause"}) {
+		t.Fatalf("stop reasons = %v", reasons)
+	}
+}
+
 func TestBreakpointRemovedDuringPause(t *testing.T) {
 	var s *testSession
 	var pauses, restores int

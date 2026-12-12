@@ -18,8 +18,9 @@
 // use these data types without linking the interpreter or the SSA builder.
 package model
 
-// Resume commands use the corresponding Debug Adapter Protocol names.
+// Execution commands use the corresponding Debug Adapter Protocol names.
 const (
+	Pause    = "pause"
 	Continue = "continue"
 	StepOver = "next"
 	StepIn   = "stepIn"
