@@ -96,17 +96,25 @@ type Debugger struct {
 	breakpoints map[location]bool
 	functions   map[*ssa.Function]*scriptFunction
 	pkg         *types.Package
-	stacks      map[uint64]*invocation
-	paused      *pause
-	step        *pause // origin of the pending step
+	stackTops   map[uint64]*invocation
+	control     runControl
 	closed      bool
 }
 
-type pause struct {
+// Only one goroutine can be stopped or stepping. A stop has a resumed
+// channel, a step has a command, and the zero value runs freely.
+type runControl struct {
 	goroutine uint64
-	frame     *invocation
-	resume    chan struct{}
-	command   string // set when the editor steps from this pause
+	origin    *invocation
+	resumed   chan struct{}
+	step      string
+}
+
+func (c *runControl) reset() {
+	if c.resumed != nil {
+		close(c.resumed)
+	}
+	*c = runControl{}
 }
 
 // New starts a session without any breakpoints.
@@ -218,7 +226,14 @@ func (d *Debugger) Resume(command string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.resumeLocked(command)
+	paused := d.control
+	if paused.resumed == nil {
+		return
+	}
+	d.control.reset()
+	if command != Continue {
+		d.control = runControl{goroutine: paused.goroutine, origin: paused.origin, step: command}
+	}
 }
 
 // Close releases the current program and prevents future bindings.
@@ -245,7 +260,7 @@ func (d *Debugger) Enter(info *ixgo.FuncInfo) {
 	defer d.mu.Unlock()
 	if fn := d.functions[info.Function]; fn != nil {
 		id := ixgo.GoroutineID()
-		d.stacks[id] = &invocation{caller: d.stacks[id], fn: fn}
+		d.stackTops[id] = &invocation{caller: d.stackTops[id], fn: fn}
 	}
 }
 
@@ -258,17 +273,17 @@ func (d *Debugger) Leave(info *ixgo.FuncInfo) {
 		return
 	}
 	id := ixgo.GoroutineID()
-	frame := d.stacks[id]
+	frame := d.stackTops[id]
 	if frame == nil || frame.fn != fn {
 		return
 	}
 	if frame.caller != nil {
-		d.stacks[id] = frame.caller
+		d.stackTops[id] = frame.caller
 		return
 	}
-	delete(d.stacks, id)
-	if d.step != nil && d.step.goroutine == id {
-		d.step = nil
+	delete(d.stackTops, id)
+	if d.control.step != "" && d.control.goroutine == id {
+		d.control.reset()
 	}
 }
 
@@ -276,7 +291,7 @@ func (d *Debugger) Leave(info *ixgo.FuncInfo) {
 func (d *Debugger) Debug(info *ixgo.DebugInfo) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	frame := d.stacks[ixgo.GoroutineID()]
+	frame := d.stackTops[ixgo.GoroutineID()]
 	if frame == nil || frame.fn.name != info.FunctionName() {
 		return
 	}
@@ -300,9 +315,8 @@ func (d *Debugger) Debug(info *ixgo.DebugInfo) {
 }
 
 func (d *Debugger) unbindLocked() {
-	d.step = nil
-	d.resumeLocked(Continue)
-	d.stacks = nil
+	d.control.reset()
+	d.stackTops = nil
 	d.functions = nil
 	d.pkg = nil
 }
@@ -317,103 +331,72 @@ func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location, layout
 	d.unbindLocked()
 	d.functions = functions
 	d.pkg = pkg.Pkg
-	d.stacks = make(map[uint64]*invocation)
+	d.stackTops = make(map[uint64]*invocation)
 	d.mu.Unlock()
 	if load := d.config.OnLoad; load != nil {
 		load(locations)
 	}
 }
 
-func (d *Debugger) resumeLocked(command string) {
-	if p := d.paused; p != nil {
-		if command != Continue {
-			p.command = command
-			d.step = p
-		}
-		d.paused = nil
-		close(p.resume)
-	}
-}
-
 func (d *Debugger) stopReasonLocked(loc location, id uint64, current *invocation) string {
-	if d.stacks[id] != current {
+	if d.stackTops[id] != current {
 		return ""
 	}
 	if d.breakpoints[loc] {
 		return "breakpoint"
 	}
-	if d.step != nil && d.step.goroutine == id && d.step.reached(current) {
+	if c := &d.control; c.step != "" && c.goroutine == id && current.completesStep(c.step, c.origin) {
 		return "step"
 	}
 	return ""
 }
 
-func (s *pause) reached(current *invocation) bool {
-	if s.command == StepIn {
-		return current.hasAncestorOrSelf(s.frame) || s.frame.hasAncestorOrSelf(current)
-	}
-	from, to := s.frame.sourceFrame(), current.sourceFrame()
-	if s.command == StepOver && from == to {
-		return true
-	}
-	// An iterator can yield back into its caller before it returns. A step
-	// over or out must wait for the origin to leave the physical stack.
-	if current.hasAncestorOrSelf(from) {
-		return false
-	}
-	for caller := from.sourceCaller(); caller != nil; caller = caller.sourceCaller() {
-		if caller.sourceFrame() == to {
-			return true
-		}
-	}
-	return false
-}
-
 func (d *Debugger) statement(site int) {
 	id := ixgo.GoroutineID()
 	d.mu.Lock()
-	frame := d.stacks[id]
+	frame := d.stackTops[id]
 	loc, ok := frame.visit(token.Pos(site))
-	if !ok {
+	if !ok || d.config.OnStop == nil {
 		d.mu.Unlock()
 		return
 	}
-	reason := d.stopReasonLocked(loc, id, frame)
-	if reason == "" || d.config.OnStop == nil {
-		d.mu.Unlock()
-		return
-	}
-	// Count all waits as one suspension. Recheck the hit after each unlock
-	// because a breakpoint or the entire binding can disappear meanwhile.
-	if pause := d.config.Pause; pause != nil {
-		d.mu.Unlock()
-		defer pause()()
-		d.mu.Lock()
+
+	// Pause host accounting once, including time behind another stop.
+	// Recheck the binding and breakpoint after every unlock.
+	pauseBudget := d.config.Pause
+	var reason string
+	for {
 		reason = d.stopReasonLocked(loc, id, frame)
-	}
-	for reason != "" && d.paused != nil {
-		resume := d.paused.resume
+		if reason == "" {
+			d.mu.Unlock()
+			return
+		}
+		wait := d.control.resumed
+		if pauseBudget == nil && wait == nil {
+			break
+		}
 		d.mu.Unlock()
-		<-resume
+		if pauseBudget != nil {
+			restore := pauseBudget()
+			defer restore()
+			pauseBudget = nil
+		} else {
+			<-wait
+		}
 		d.mu.Lock()
-		reason = d.stopReasonLocked(loc, id, frame)
 	}
-	if reason == "" {
-		d.mu.Unlock()
-		return
-	}
-	p := &pause{goroutine: id, frame: frame, resume: make(chan struct{})}
-	d.paused = p
-	d.step = nil
+
+	resumed := make(chan struct{})
+	d.control = runControl{goroutine: id, origin: frame, resumed: resumed}
 	pkg := d.pkg
 	d.mu.Unlock()
 
-	stop := stopped(pkg, frame, reason)
+	stop := snapshotStop(pkg, frame, reason)
 	select {
-	case <-p.resume:
+	case <-resumed:
 		return
 	default:
-		d.config.OnStop(stop, p.resume)
-		<-p.resume
+		d.config.OnStop(stop, resumed)
+		<-resumed
 	}
 }

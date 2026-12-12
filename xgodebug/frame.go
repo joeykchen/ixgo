@@ -37,14 +37,14 @@ type observation struct {
 }
 
 type invocation struct {
-	caller     *invocation
-	rangeOwner *invocation // invocation that owns this yield callback's range statement
-	rangeCell  *bool       // first-visit flag of the active range-over-func loop
-	fn         *scriptFunction
-	pos        token.Pos // last mapped statement
-	scopePos   token.Pos // statement entry or the call where the caller is suspended
-	values     map[*types.Var]observation
-	receiver   any
+	caller       *invocation
+	rangeOwner   *invocation // invocation that owns this yield callback's range statement
+	rangeCell    *bool       // first-visit flag of the active range-over-func loop
+	fn           *scriptFunction
+	statementPos token.Pos // last mapped statement
+	scopePos     token.Pos // statement entry or the call where the caller is suspended
+	values       map[*types.Var]observation
+	receiver     any
 }
 
 func (f *invocation) visit(pos token.Pos) (location, bool) {
@@ -57,19 +57,19 @@ func (f *invocation) visit(pos token.Pos) (location, bool) {
 	}
 	// A call can change scopePos even when we revisit the same statement.
 	f.scopePos = pos
-	if f.pos != pos {
+	if f.statementPos != pos {
 		// Keep shadowed outer bindings until their lexical scope ends.
 		for v := range f.values {
 			if scope := v.Parent(); scope != nil && !scope.Contains(pos) {
 				delete(f.values, v)
 			}
 		}
-		f.pos = pos
+		f.statementPos = pos
 	}
 	return loc, true
 }
 
-func (f *invocation) hasAncestorOrSelf(target *invocation) bool {
+func (f *invocation) stackContains(target *invocation) bool {
 	for ; f != nil; f = f.caller {
 		if f == target {
 			return true
@@ -88,6 +88,29 @@ func (f *invocation) sourceFrame() *invocation {
 // A range body executes in its enclosing source function. Keep its current
 // statement and locals, skipping the intervening yield and iterator calls.
 func (f *invocation) sourceCaller() *invocation { return f.sourceFrame().caller }
+
+// Step-in follows the physical stack. Step-over and step-out follow
+// source frames, which hide the iterator calls around a range body.
+func (current *invocation) completesStep(command string, origin *invocation) bool {
+	if command == StepIn {
+		return current.stackContains(origin) || origin.stackContains(current)
+	}
+	from, to := origin.sourceFrame(), current.sourceFrame()
+	if command == StepOver && from == to {
+		return true
+	}
+	// An iterator can yield back into its caller before it returns. A step
+	// over or out must wait for the origin to leave the physical stack.
+	if current.stackContains(from) {
+		return false
+	}
+	for caller := from.sourceCaller(); caller != nil; caller = caller.sourceCaller() {
+		if caller.sourceFrame() == to {
+			return true
+		}
+	}
+	return false
+}
 
 func (f *invocation) observe(obj *types.Var, o observation) {
 	switch obj.Name() {
@@ -138,7 +161,7 @@ func (f *invocation) observe(obj *types.Var, o observation) {
 }
 
 func (f *invocation) snapshot(values *valueSnapshot, pkg *types.Package) Frame {
-	loc := f.fn.entries[f.pos]
+	loc := f.fn.entries[f.statementPos]
 	source := f.sourceFrame()
 	out := Frame{Source: loc.source, Line: loc.line, Function: source.fn.name}
 	if source.fn.class != nil {
@@ -211,11 +234,11 @@ func (f *invocation) visibleLocals(locals []*types.Var, pkgScope *types.Scope, h
 	return locals
 }
 
-func stopped(pkg *types.Package, frame *invocation, reason string) Stop {
+func snapshotStop(pkg *types.Package, frame *invocation, reason string) Stop {
 	msg := Stop{Reason: reason}
 	values := newValueSnapshot(pkg.Path())
 	for ; frame != nil && len(msg.Frames) < maxStackFrames; frame = frame.sourceCaller() {
-		if frame.pos.IsValid() {
+		if frame.statementPos.IsValid() {
 			msg.Frames = append(msg.Frames, frame.snapshot(values, pkg))
 		}
 	}

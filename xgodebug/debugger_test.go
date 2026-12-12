@@ -219,6 +219,7 @@ func TestResumeFromStopCallback(t *testing.T) {
 			default:
 			}
 			s.Resume(StepOver)
+			s.Resume(Continue) // A duplicate resume must leave the pending step intact.
 			select {
 			case <-resumed:
 			default:
@@ -617,9 +618,25 @@ func main() {
 }
 `
 	for _, remove := range []bool{false, true} {
-		s := startScript(t, src)
+		// Wait for both hits before changing the breakpoints. Otherwise the
+		// second goroutine might only reach the line after removal.
+		paused := make(chan struct{}, 2)
+		restored := make(chan struct{}, 2)
+		s := prepareScript(t, ixgo.NewContext(0), src, Config{
+			Pause: func() func() {
+				paused <- struct{}{}
+				return func() { restored <- struct{}{} }
+			},
+		})
 		s.breakAt("helper.gox", 3)
 		s.expectStop("helper.gox", 3, "breakpoint")
+		for range 2 {
+			select {
+			case <-paused:
+			case <-time.After(5 * time.Second):
+				t.Fatal("both goroutines must reach the breakpoint")
+			}
+		}
 		if remove {
 			s.SetBreakpoints(nil)
 		}
@@ -629,5 +646,8 @@ func main() {
 			s.Resume(Continue)
 		}
 		s.wait()
+		if len(restored) != 2 {
+			t.Fatalf("restored %d of 2 paused goroutines", len(restored))
+		}
 	}
 }
