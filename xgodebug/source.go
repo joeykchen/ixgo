@@ -255,29 +255,37 @@ func inspectFunction(fn *ssa.Function, immutable map[token.Pos]bool, classes scr
 	// without one (e.g. a zero-initialized variable in a loop) can execute
 	// again without reporting its new value. A captured or address-taken
 	// local can also change in a different invocation or through an alias.
-	memory := make(map[token.Pos]bool)
+	inMemory := make(map[token.Pos]bool)
 	for _, v := range fn.FreeVars {
-		memory[v.Pos()] = true
+		inMemory[v.Pos()] = true
 	}
-	var lastRef *ssa.DebugRef
-	for inst := range ssautil.Instructions(fn) {
+	for _, block := range fn.Blocks {
+		f.inspectBlock(block, inMemory)
+	}
+	for v := range f.locals {
+		if inMemory[v.Pos()] {
+			f.locals[v] = immutable[v.Pos()]
+		}
+	}
+	return f
+}
+
+// ixgo only reports DebugRefs. Walking backward within one block pairs a
+// reference with the first call before the next reference or statement entry.
+func (f *scriptFunction) inspectBlock(block *ssa.BasicBlock, inMemory map[token.Pos]bool) {
+	var nextCall token.Pos
+	for _, inst := range slices.Backward(block.Instrs) {
 		switch v := inst.(type) {
 		case *ssa.Alloc:
-			memory[v.Pos()] = true
+			inMemory[v.Pos()] = true
 		case *ssa.Call:
-			// ixgo reports DebugRefs but has no hook for the call instruction.
-			// Record its lexical position on the preceding executed DebugRef.
-			if lastRef != nil {
-				var call token.Pos
-				if lastRef.Block() == v.Block() && !isStatementEntry(v) {
-					call = v.Pos()
-				}
-				f.bindRef(lastRef, call)
-				lastRef = nil
+			nextCall = token.NoPos
+			if !isStatementEntry(v) {
+				nextCall = v.Pos()
 			}
 		case *ssa.DebugRef:
-			f.bindRef(lastRef, token.NoPos)
-			lastRef = v
+			f.bindRef(v, nextCall)
+			nextCall = token.NoPos
 			obj, ok := v.Object().(*types.Var)
 			if !ok || obj.IsField() || obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope() {
 				continue
@@ -285,23 +293,13 @@ func inspectFunction(fn *ssa.Function, immutable map[token.Pos]bool, classes scr
 			f.private.inspect(v.X)
 			f.locals[obj] = f.locals[obj] || v.Pos() == obj.Pos()
 			if v.IsAddr {
-				memory[obj.Pos()] = true
+				inMemory[obj.Pos()] = true
 			}
 		}
 	}
-	f.bindRef(lastRef, token.NoPos)
-	for v := range f.locals {
-		if memory[v.Pos()] {
-			f.locals[v] = immutable[v.Pos()]
-		}
-	}
-	return f
 }
 
 func (f *scriptFunction) bindRef(ref *ssa.DebugRef, call token.Pos) {
-	if ref == nil {
-		return
-	}
 	key := debugRefKey{ref.Expr, ref.Object(), ref.IsAddr}
 	site := debugSite{ref, call}
 	if prev, ok := f.refs[key]; ok {
