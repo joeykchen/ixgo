@@ -25,6 +25,7 @@ package xgodebug
 
 import (
 	"context"
+	"go/ast"
 	"go/token"
 	"go/types"
 	"maps"
@@ -36,6 +37,7 @@ import (
 	"github.com/goplus/ixgo/xgobuild"
 	"github.com/goplus/ixgo/xgodebug/model"
 	"github.com/goplus/mod/modfile"
+	"golang.org/x/tools/go/ast/astutil"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -101,22 +103,6 @@ type Debugger struct {
 	closed      bool
 }
 
-// A pending command is either a pause on any goroutine or a step from
-// one invocation. A suspended invocation holds a channel instead.
-type runControl struct {
-	goroutine uint64
-	origin    *invocation
-	resumed   chan struct{}
-	command   string
-}
-
-func (c *runControl) reset() {
-	if c.resumed != nil {
-		close(c.resumed)
-	}
-	*c = runControl{}
-}
-
 // New starts a session without any breakpoints.
 func New(config Config) *Debugger {
 	config.SourceExtensions = slices.Clone(config.SourceExtensions)
@@ -166,7 +152,7 @@ func Install(ctx *ixgo.Context, observer Observer) {
 func (d *Debugger) RunFile(ctx *ixgo.Context, filename string, src any, args []string) (int, error) {
 	Install(ctx, d)
 	compiler := xgobuild.NewContext(ctx)
-	compiler.LookupClass = d.lookupClass
+	compiler.LookupClass = d.config.lookupClass
 	source, err := compiler.BuildFile(filename, src)
 	if err != nil {
 		return 2, err
@@ -202,138 +188,82 @@ func (d *Debugger) RunFile(ctx *ixgo.Context, filename string, src any, args []s
 	return ctx.RunInterp(interp, filename, args)
 }
 
-// SetBreakpoints replaces the complete set of source paths and line numbers.
-// Paths are relative to the source root and use slash separators.
-func (d *Debugger) SetBreakpoints(points map[string][]int) {
-	set := make(map[location]bool)
-	for file, lines := range points {
-		for _, line := range lines {
-			set[location{file, line}] = true
+// LoadScript instruments the debug program. The returned callback binds only
+// the entries that survive SSA construction and any subsequent optimization.
+func (d *Debugger) LoadScript(ctx *ixgo.Context, source []byte) (*ssa.Package, func(), error) {
+	return d.loadScript(ctx, source, d.config.SourceRoot)
+}
+
+func (d *Debugger) loadScript(ctx *ixgo.Context, source []byte, root string) (*ssa.Package, func(), error) {
+	file, err := ctx.ParseFile("main.go", source)
+	if err != nil {
+		return nil, nil, err
+	}
+	sources, layout := d.config.mapSources(ctx.FileSet, file, root)
+	entries, switches := instrumentFile(file, sources, layout.frameworkPath)
+	if len(entries) != 0 {
+		if err := d.installStatementHook(ctx, file); err != nil {
+			return nil, nil, err
 		}
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.closed {
-		d.breakpoints = set
-	}
-}
-
-// Pause requests a stop before the next executable statement of the bound
-// program, replacing any pending step. A breakpoint there takes precedence.
-// Repeated requests and requests while stopped or unbound have no effect.
-func (d *Debugger) Pause() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if d.pkg != nil && d.control.resumed == nil {
-		d.control = runControl{command: model.Pause}
-	}
-}
-
-// Resume continues a stop or starts a step. Unknown commands and commands
-// received while running are ignored.
-func (d *Debugger) Resume(command string) {
-	if !model.IsResume(command) {
-		return
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	paused := d.control
-	if paused.resumed == nil {
-		return
-	}
-	d.control.reset()
-	if command != Continue {
-		d.control = runControl{goroutine: paused.goroutine, origin: paused.origin, command: command}
-	}
-}
-
-// Close releases the current program and prevents future bindings.
-func (d *Debugger) Close() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.closed = true
-	d.breakpoints = nil
-	d.unbindLocked()
-}
-
-// Unbind releases suspended goroutines and program state. Breakpoints
-// survive so they can be reused when the program is rebuilt.
-func (d *Debugger) Unbind() {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.unbindLocked()
-}
-
-// Enter tracks invocations with mapped script source. A native
-// callback can reenter ixgo on the same goroutine, or start a separate one.
-func (d *Debugger) Enter(info *ixgo.FuncInfo) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	if fn := d.functions[info.Function]; fn != nil {
-		id := ixgo.GoroutineID()
-		d.stackTops[id] = &invocation{caller: d.stackTops[id], fn: fn}
-	}
-}
-
-// Leave pops a mapped invocation and expires steps from completed callbacks.
-func (d *Debugger) Leave(info *ixgo.FuncInfo) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	fn := d.functions[info.Function]
-	if fn == nil {
-		return
-	}
-	id := ixgo.GoroutineID()
-	frame := d.stackTops[id]
-	if frame == nil || frame.fn != fn {
-		return
-	}
-	if frame.caller != nil {
-		d.stackTops[id] = frame.caller
-		return
-	}
-	delete(d.stackTops, id)
-	if d.control.goroutine == id && d.control.command != "" {
-		d.control.reset()
-	}
-}
-
-// Debug observes SSA debug references. Only statement entries can suspend execution.
-func (d *Debugger) Debug(info *ixgo.DebugInfo) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	frame := d.stackTops[ixgo.GoroutineID()]
-	if frame == nil || frame.fn.name != info.FunctionName() {
-		return
-	}
-	object := info.Object()
-	site, ok := frame.fn.refs[debugRefKey{info.Expr, object, info.IsAddr}]
-	if !ok {
-		return
-	}
-	if site.call.IsValid() {
-		frame.scopePos = site.call
-	}
-	if site.ref == nil {
-		if obj, ok := object.(*types.Var); ok {
-			delete(frame.values, obj)
+	if len(switches) != 0 {
+		// Check the original guard before adding uses in each case.
+		if err := checkTypeSwitchGuards(ctx, file, source); err != nil {
+			return nil, nil, err
 		}
-		return
+		for _, s := range switches {
+			rewriteTypeSwitch(s)
+		}
 	}
-	if obj, value, ok := info.AsVar(); ok {
-		frame.observe(obj, observation{site.ref, value})
+	pkg, err := ctx.LoadAstFile(file.Name.Name, file)
+	if err != nil {
+		return nil, nil, err
 	}
+	return pkg, func() { d.bind(pkg, entries, layout) }, nil
 }
 
-func (d *Debugger) unbindLocked() {
-	d.control.reset()
-	d.stackTops = nil
-	d.functions = nil
-	d.pkg = nil
+const statementPackage = "ixgo.local/debug/statement"
+const statementAPI = `package statement
+const True = true
+const False = false
+func Entry(pos int) bool
+`
+
+func (d *Debugger) installStatementHook(ctx *ixgo.Context, file *ast.File) error {
+	if ctx.SourcePackage(statementPackage) == nil {
+		if err := ctx.AddImportFile(statementPackage, "statement.go", statementAPI); err != nil {
+			return err
+		}
+	}
+	ctx.RegisterExternal(statementPackage+".Entry", func(pos int) bool {
+		d.onStatement(token.Pos(pos))
+		return true
+	})
+	astutil.AddNamedImport(ctx.FileSet, file, markerImport, statementPackage)
+	return nil
+}
+
+func checkTypeSwitchGuards(ctx *ixgo.Context, file *ast.File, source []byte) error {
+	name := file.Name.Name
+	// A partial check in non-strict mode could print warnings again on retry.
+	if ctx.Mode&ixgo.EnableNoStrict == 0 {
+		check := ixgo.SourcePackage{Context: ctx, Package: types.NewPackage(name, name), Files: []*ast.File{file}}
+		if err := check.Load(); err == nil {
+			return nil
+		}
+	}
+	// The full loader knows about custom builtins and embed data. It can add
+	// initializers to the AST, so validate a fresh copy before instrumenting.
+	original, err := ctx.ParseFile("main.go", source)
+	if err != nil {
+		return err
+	}
+	_, err = ctx.LoadAstFile(name, original)
+	return err
 }
 
 func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location, layout classLayout) {
-	functions, locations := bindStatements(entries, pkg, layout)
+	functions, locations := bindStatements(pkg, entries, layout)
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
@@ -349,69 +279,26 @@ func (d *Debugger) bind(pkg *ssa.Package, entries map[token.Pos]location, layout
 	}
 }
 
-func (d *Debugger) stopReasonLocked(loc location, id uint64, current *invocation) string {
-	c := &d.control
-	switch {
-	case d.breakpoints[loc]:
-		return "breakpoint"
-	case c.command == model.Pause:
-		return model.Pause
-	case c.command != "" && c.goroutine == id && current.completesStep(c.command, c.origin):
-		return "step"
-	}
-	return ""
+// Unbind releases suspended goroutines and program state. Breakpoints
+// survive so they can be reused when the program is rebuilt.
+func (d *Debugger) Unbind() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.unbindLocked()
 }
 
-func (d *Debugger) statement(site int) {
-	id := ixgo.GoroutineID()
+func (d *Debugger) unbindLocked() {
+	d.control.reset()
+	d.stackTops = nil
+	d.functions = nil
+	d.pkg = nil
+}
+
+// Close releases the current program and prevents future bindings.
+func (d *Debugger) Close() {
 	d.mu.Lock()
-	frame := d.stackTops[id]
-	loc, ok := frame.visit(token.Pos(site))
-	if !ok || d.config.OnStop == nil {
-		d.mu.Unlock()
-		return
-	}
-
-	// Pause host accounting once, including time behind another stop.
-	// Recheck the binding and breakpoint after every unlock.
-	pauseBudget := d.config.Pause
-	var reason string
-	for {
-		reason = d.stopReasonLocked(loc, id, frame)
-		if reason == "" {
-			d.mu.Unlock()
-			return
-		}
-		wait := d.control.resumed
-		if pauseBudget == nil && wait == nil {
-			break
-		}
-		d.mu.Unlock()
-		if pauseBudget != nil {
-			restore := pauseBudget()
-			defer restore()
-			pauseBudget = nil
-		} else {
-			<-wait
-		}
-		d.mu.Lock()
-		if d.stackTops[id] != frame {
-			d.mu.Unlock()
-			return
-		}
-	}
-
-	resumed := make(chan struct{})
-	d.control = runControl{goroutine: id, origin: frame, resumed: resumed}
-	pkg := d.pkg
-	d.mu.Unlock()
-
-	stop := snapshotStop(pkg, frame, reason)
-	select {
-	case <-resumed:
-		return
-	default:
-		d.config.OnStop(stop, resumed)
-		<-resumed
-	}
+	defer d.mu.Unlock()
+	d.closed = true
+	d.breakpoints = nil
+	d.unbindLocked()
 }

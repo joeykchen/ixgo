@@ -131,7 +131,7 @@ func (f *invocation) observe(obj *types.Var, o observation) {
 			}
 		}
 		return
-	case classReceiver:
+	case receiverAlias:
 		if !o.ref.IsAddr { // the prologue reads the receiver even when a closure captured its cell
 			f.receiver = o.value
 		}
@@ -160,13 +160,22 @@ func (f *invocation) observe(obj *types.Var, o observation) {
 	f.values[obj] = o
 }
 
+func snapshotStop(pkg *types.Package, frame *invocation, reason string) Stop {
+	msg := Stop{Reason: reason}
+	values := newValueSnapshot(pkg.Path())
+	for ; frame != nil && len(msg.Frames) < maxStackFrames; frame = frame.sourceCaller() {
+		if frame.statementPos.IsValid() {
+			msg.Frames = append(msg.Frames, frame.snapshot(values, pkg))
+		}
+	}
+	return msg
+}
+
 func (f *invocation) snapshot(values *valueSnapshot, pkg *types.Package) Frame {
 	loc := f.fn.entries[f.statementPos]
 	source := f.sourceFrame()
 	out := Frame{Source: loc.source, Line: loc.line, Function: source.fn.name}
-	if source.fn.class != nil {
-		out.Receiver = source.fn.class.snapshot(values, source.receiver)
-	}
+	out.Receiver = values.receiver(source.fn.receiverFields, source.receiver)
 	var buf [maxFrameVariables]*types.Var
 	locals := f.visibleLocals(buf[:0], pkg.Scope(), out.Receiver != nil)
 	if len(locals) == 0 {
@@ -220,7 +229,7 @@ func (f *invocation) visibleLocals(locals []*types.Var, pkgScope *types.Scope, h
 		// variable still shadows the outer binding.
 		declaring, binding := scope.LookupParent(name, f.scopePos)
 		obj, ok := binding.(*types.Var)
-		if !ok || obj.IsField() || declaring == pkgScope || hasReceiver && name == "this" && obj.Pos() == f.fn.receiverPos {
+		if !ok || obj.IsField() || declaring == pkgScope || hasReceiver && name == receiverName && obj.Pos() == f.fn.receiverPos {
 			continue
 		}
 		if _, known := f.fn.locals[obj]; !known && (body == nil || obj.Pos() < body.Pos() || obj.Pos() >= body.End()) {
@@ -232,15 +241,4 @@ func (f *invocation) visibleLocals(locals []*types.Var, pkgScope *types.Scope, h
 		}
 	}
 	return locals
-}
-
-func snapshotStop(pkg *types.Package, frame *invocation, reason string) Stop {
-	msg := Stop{Reason: reason}
-	values := newValueSnapshot(pkg.Path())
-	for ; frame != nil && len(msg.Frames) < maxStackFrames; frame = frame.sourceCaller() {
-		if frame.statementPos.IsValid() {
-			msg.Frames = append(msg.Frames, frame.snapshot(values, pkg))
-		}
-	}
-	return msg
 }

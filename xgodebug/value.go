@@ -48,6 +48,29 @@ func newValueSnapshot(scriptPackage string) *valueSnapshot {
 	return &valueSnapshot{scriptPackage: scriptPackage, remaining: maxSnapshotNodes}
 }
 
+func (s *valueSnapshot) receiver(fields []classField, self any) *Variable {
+	v := reflect.ValueOf(self)
+	if len(fields) == 0 || v.Kind() != reflect.Pointer {
+		return nil
+	}
+	instance := v.Elem()
+	if instance.Kind() != reflect.Struct || instance.Type().PkgPath() != s.scriptPackage {
+		return nil
+	}
+	typ := shortText(v.Type().String())
+	receiver := &Variable{Name: receiverName, Type: typ, Value: typ}
+	s.children(receiver, len(fields), maxFrameVariables, func(i int) Variable {
+		field := fields[i]
+		if field.index != nil {
+			if value, err := instance.FieldByIndexErr(field.index); err == nil {
+				return s.variable(field.name, value, 0, false)
+			}
+		}
+		return Variable{Name: field.name, Type: field.typ, Value: "<unavailable>"}
+	})
+	return receiver
+}
+
 func (s *valueSnapshot) describeRef(name string, value any, address, private bool) Variable {
 	v := reflect.ValueOf(value)
 	if address && v.Kind() == reflect.Pointer {

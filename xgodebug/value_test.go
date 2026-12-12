@@ -152,7 +152,7 @@ func main() { (&Counter{score: 7}).run() }
 	if err != nil {
 		t.Fatal(err)
 	}
-	for fn := range scriptFunctions(pkg, nil) {
+	for fn := range collectScriptFunctions(pkg, nil) {
 		f := &scriptFunction{Function: fn}
 		f.inspect(nil, nil)
 		functions[f.name] = f
@@ -187,17 +187,17 @@ func TestSharedDebugReference(t *testing.T) {
 	same := *a
 	b := &ssa.DebugRef{Expr: expr, X: new(ssa.Alloc)}
 	key := debugRefKey{expr: expr}
-	f := scriptFunction{refs: make(map[debugRefKey]debugSite)}
+	f := scriptFunction{refs: make(map[debugRefKey]debugRefSite)}
 	for _, tt := range []struct {
 		ref  *ssa.DebugRef
 		call token.Pos
-		want debugSite
+		want debugRefSite
 	}{
-		{a, 10, debugSite{a, 10}},
-		{&same, 10, debugSite{&same, 10}},
-		{a, 20, debugSite{ref: a}},
-		{b, 20, debugSite{}},
-		{b, 20, debugSite{}},
+		{a, 10, debugRefSite{a, 10}},
+		{&same, 10, debugRefSite{&same, 10}},
+		{a, 20, debugRefSite{ref: a}},
+		{b, 20, debugRefSite{}},
+		{b, 20, debugRefSite{}},
 	} {
 		f.bindRef(tt.ref, tt.call)
 		if got := f.refs[key]; got != tt.want {
@@ -603,7 +603,7 @@ func main() { `+tt.body+` }`)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := escapedClassFields(pkg, scriptFunctions(pkg, nil), "") != nil; got != tt.readable {
+			if got := escapedClassFields(pkg, collectScriptFunctions(pkg, nil), "") != nil; got != tt.readable {
 				t.Errorf("field readable = %t, want %t", got, tt.readable)
 			}
 		})
@@ -679,18 +679,18 @@ func TestScriptClassSnapshot(t *testing.T) {
 		*project
 		id int
 	}
-	class := scriptClass{fields: []classField{
+	fields := []classField{
 		{name: "id", typ: "int", index: []int{1}},
 		{name: "score", typ: "int", index: []int{0, 0}},
-	}}
+	}
 	values := newValueSnapshot(reflect.TypeFor[record]().PkgPath())
 	for _, self := range []any{record{}, (*record)(nil), new(struct{})} {
-		if got := class.snapshot(values, self); got != nil {
+		if got := values.receiver(fields, self); got != nil {
 			t.Errorf("unexpected receiver snapshot for %T: %+v", self, got)
 		}
 	}
 	self := &record{id: 17} // The embedded project has not been attached yet.
-	receiver := class.snapshot(values, self)
+	receiver := values.receiver(fields, self)
 	if receiver == nil {
 		t.Fatal("missing record receiver")
 	}
@@ -698,7 +698,7 @@ func TestScriptClassSnapshot(t *testing.T) {
 		t.Fatalf("fields before project attachment: %+v", receiver.Children)
 	}
 	values.remaining = 1
-	receiver = class.snapshot(values, self)
+	receiver = values.receiver(fields, self)
 	if len(receiver.Children) != 1 || receiver.Children[0].Name != "id" || !strings.Contains(receiver.Value, "showing 1 of 2") || values.remaining != 0 {
 		t.Errorf("truncated receiver = %+v, remaining budget = %d", receiver, values.remaining)
 	}

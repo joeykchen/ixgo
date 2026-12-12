@@ -19,6 +19,7 @@ package xgodebug
 import (
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,6 +29,74 @@ import (
 	_ "github.com/goplus/ixgo/pkg/embed"
 	"github.com/goplus/ixgo/xgobuild"
 )
+
+func TestSourceProjectSelection(t *testing.T) {
+	ctx := ixgo.NewContext(0)
+	file, err := ctx.ParseFile("main.go", `package main
+//line suite/Case_test.gox:2
+var a int
+//line task.gsh:3
+var b int`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := Config{TrustSerialHost: true}
+	sources, layout := config.mapSources(ctx.FileSet, file, "")
+	if len(sources.lines) != 2 || layout.project != nil {
+		t.Fatalf("mixed frameworks must keep both locations without sharing fields: %v %+v", sources.lines, layout)
+	}
+	project, _ := xgobuild.LookupClass("_test.gox")
+	config = Config{Project: project}
+	sources, layout = config.mapSources(ctx.FileSet, file, "")
+	if len(sources.lines) != 1 || sources.at(file.Decls[0].Pos()).source != "suite/Case_test.gox" || layout.project == nil {
+		t.Fatalf("scoped project: %v %+v", sources.lines, layout)
+	}
+}
+
+func TestExtraSourceExtension(t *testing.T) {
+	const source = `package main
+var n int
+func main() {
+ //line pages\index.page:4:2
+ n++
+ //line main.xgo:7
+ n++
+}`
+	s := startScript(t, source)
+	if got := s.configure(nil); !reflect.DeepEqual(got, map[string][]int{"main.xgo": {7}}) {
+		t.Fatalf("default locations = %v", got)
+	}
+	s.wait()
+	s = prepareScript(t, ixgo.NewContext(0), source, Config{SourceExtensions: []string{".page"}})
+	s.breakAt("pages/index.page", 4)
+	s.expectStop("pages/index.page", 4, "breakpoint")
+	s.step(StepOver, "main.xgo", 7)
+	s.continueToExit()
+}
+
+func TestLineDirective(t *testing.T) {
+	loc, ext := parseLineDirective("", `//line v1.2\docs\Case_test.gox:007:0`)
+	if loc != (location{"v1.2/docs/Case_test.gox", 7}) || ext != ".gox" {
+		t.Fatalf("got %v, %q", loc, ext)
+	}
+	for _, pos := range []string{"", "0", "-1", "+1", "18446744073709551616", "1:", "1:-2", "1:2:3", "1:2 "} {
+		if loc, _ := parseLineDirective("", "//line main.xgo:"+pos); loc.source != "" {
+			t.Errorf("accepted position %q", pos)
+		}
+	}
+}
+
+func TestSourceLinesIgnoreStringContentsAndKeepPaths(t *testing.T) {
+	const source = "package main\nvar raw = `\n//line false.xgo:9:1\nstring contents\n`\n" +
+		"func main() {\n\t//line left/Counter.xgo:2:1\n_ = raw\n\t//line right/Counter.xgo:3:1\n_ = raw\n" +
+		"// generated helper\n//line ../outside.xgo:1\n_ = raw\n}"
+	s := startScript(t, source)
+	want := map[string][]int{"left/Counter.xgo": {2}, "right/Counter.xgo": {3}}
+	if got := s.configure(nil); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	s.wait()
+}
 
 func breakInXGo(t *testing.T, script string, lines ...int) *testSession {
 	t.Helper()
